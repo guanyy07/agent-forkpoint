@@ -1,0 +1,48 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Action bundle is up to date
+        run: |
+          npm run build:action
+          git diff --exit-code action/forkpoint.mjs
+  action-self-test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Identical cassettes pass
+        uses: ./
+        with:
+          baseline: examples/fixtures/baseline.jsonl
+          candidate: examples/fixtures/identical.jsonl
+          comment: "false"
+      - name: Fatal drift is detected (expected to fail, so invert)
+        id: fatal
+        continue-on-error: true
+        uses: ./
+        with:
+          baseline: examples/fixtures/baseline.jsonl
+          candidate: examples/fixtures/fatal-drift.jsonl
+          comment: "false"
+      - name: Assert fatal drift failed the gate
+        if: steps.fatal.outcome != 'failure'
+        run: |
+          echo "::error::fatal-drift fixture should have failed the gate"
+          exit 1

@@ -100,11 +100,47 @@ one event (`kind`, `tool`/`model`, `matchKey`, `occurrence`, redacted
 - `wrapFetch` covers fetch-based SDKs (OpenAI-compatible, Anthropic);
   there is no MITM proxy and no per-vendor SDK patching.
 
+## GitHub Action
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write   # only needed for the sticky comment
+steps:
+  - uses: actions/checkout@v4
+  - uses: guanyy07/agent-forkpoint@v1   # pending first release
+    with:
+      baseline: traces/baseline.jsonl
+      candidate: traces/candidate.jsonl
+      fail-on: fatal        # fatal | warn | never
+```
+
+The diff always lands in the step summary; on PRs one sticky comment is
+posted/updated in place. Fork PRs (read-only token) skip commenting with a
+warning instead of failing — we never use `pull_request_target`.
+
+Gate semantics, plainly: **strict-replay is the deterministic PR gate**
+(zero network, zero model nondeterminism). **frozen-tools is a sampling
+check** for prompt/model changes — a live model can fork on its own, so
+treat its reds as "look here", not proof of regression.
+
+## Tested with
+
+Real published SDKs (devDependencies only; zero runtime deps), against
+local mock endpoints / in-memory transport, no real keys:
+
+- `openai` 7.83.0 — chat completions + streaming, record → replay
+- `@anthropic-ai/sdk` 1.25.0 — messages, record → replay
+- `@modelcontextprotocol/sdk` 1.32.3 — real Client/Server over
+  InMemoryTransport, frozen-tools replay, drifted write fails closed
+
 ## Status
 
-MVP `0.1.0`, local development. Package name `agent-flight-recorder` was
-already taken on npm, hence **agent-forkpoint** (the fork point is the
-product). Not yet published; GitHub release pending owner confirmation.
+`0.2.0` in development (Phase 1 of [docs/ROADMAP.md](docs/ROADMAP.md):
+real-SDK smoke tests + GitHub Action). Package name
+`agent-flight-recorder` was already taken on npm, hence
+**agent-forkpoint** (the fork point is the product). Not yet published;
+GitHub/npm release pending owner confirmation.
 
 ## License
 

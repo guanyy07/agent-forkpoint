@@ -1,0 +1,4 @@
+{"type":"header","schemaVersion":1,"traceId":"fixture-base","createdAt":"2026-12-31T01:21:38.766Z"}
+{"type":"event","seq":0,"kind":"llm","model":"m1","matchKey":"523ae649dc751e20fcbf7d96f88471cc175be3300511f3d36f82fe444bd38ecc","occurrence":0,"request":{"model":"m1","messages":[{"role":"user","content":"hi"}]},"response":{"text":"hello"},"status":"ok","durationMs":1}
+{"type":"event","seq":1,"kind":"mcp","tool":"search","matchKey":"cd0b2292db85c2e16516f1a9da57341d112b83f210ffbb464cbca73e962a2edf","occurrence":0,"request":{"q":"tokyo"},"response":{"hits":[1]},"status":"ok","durationMs":1}
+{"type":"event","seq":2,"kind":"mcp","tool":"write_file","matchKey":"95feb4233dfa4f745b7043392dcc70bf140937cec0a1d3ddabfa16e1e48b5041","occurrence":0,"request":{"path":"b.txt","content":"x"},"response":{"ok":true},"status":"ok","durationMs":0}

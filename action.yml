@@ -1,0 +1,94 @@
+name: agent-forkpoint trajectory gate
+description: >-
+  Diff two agent trajectory cassettes, locate the first fork point, post a
+  sticky PR comment, and fail the job on drift at/above the chosen severity.
+author: guanyy07
+branding:
+  icon: git-branch
+  color: purple
+
+inputs:
+  baseline:
+    description: Path to the baseline cassette (.jsonl)
+    required: true
+  candidate:
+    description: Path to the candidate cassette (.jsonl)
+    required: true
+  fail-on:
+    description: "Severity that fails the job: fatal | warn | never"
+    required: false
+    default: fatal
+  comment:
+    description: Post/update a sticky PR comment with the diff (true|false)
+    required: false
+    default: "true"
+  token:
+    description: >-
+      Token for the PR comment. Needs pull-requests: write.
+      On fork PRs the default token is read-only; commenting is skipped
+      with a warning and the diff still lands in the step summary.
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  verdict:
+    description: identical | drift | fatal-drift (empty on usage/IO error)
+    value: ${{ steps.diff.outputs.verdict }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Node
+      uses: actions/setup-node@v4
+      with:
+        node-version: 20
+
+    - name: Diff cassettes
+      id: diff
+      shell: bash
+      env:
+        BASELINE: ${{ inputs.baseline }}
+        CANDIDATE: ${{ inputs.candidate }}
+        FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        set +e
+        node "$GITHUB_ACTION_PATH/action/forkpoint.mjs" diff "$BASELINE" "$CANDIDATE" \
+          --md --fail-on "$FAIL_ON" > "$RUNNER_TEMP/forkpoint-diff.md" 2> "$RUNNER_TEMP/forkpoint-err.txt"
+        code=$?
+        set -e
+        cat "$RUNNER_TEMP/forkpoint-diff.md" >> "$GITHUB_STEP_SUMMARY"
+        if [ -s "$RUNNER_TEMP/forkpoint-err.txt" ]; then
+          cat "$RUNNER_TEMP/forkpoint-err.txt" >&2
+        fi
+        case "$code" in
+          0) echo "verdict=identical-or-below-threshold" >> "$GITHUB_OUTPUT" ;;
+          1) echo "verdict=drift-at-or-above-threshold" >> "$GITHUB_OUTPUT" ;;
+          *) echo "verdict=" >> "$GITHUB_OUTPUT" ;;
+        esac
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        # Do not fail yet: the comment step must run first. The final
+        # step re-raises this code so drift still gates the merge.
+        exit 0
+
+    - name: Post sticky PR comment
+      if: inputs.comment == 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        FORKPOINT_MARKDOWN_FILE: ${{ runner.temp }}/forkpoint-diff.md
+        FORKPOINT_TOKEN: ${{ inputs.token }}
+      run: node "$GITHUB_ACTION_PATH/action/comment.mjs"
+
+    - name: Enforce verdict
+      shell: bash
+      env:
+        CODE: ${{ steps.diff.outputs.exit-code }}
+        FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        if [ "$CODE" = "1" ]; then
+          echo "::error::Trajectory drift at/above fail-on=$FAIL_ON. See step summary / PR comment for the first fork point."
+          exit 1
+        elif [ "$CODE" != "0" ]; then
+          echo "::error::forkpoint diff failed with exit code $CODE (usage/IO error, not drift)."
+          exit "$CODE"
+        fi
+        echo "No drift at/above fail-on=$FAIL_ON."

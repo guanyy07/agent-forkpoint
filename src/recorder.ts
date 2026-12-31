@@ -254,20 +254,29 @@ export interface McpClientLike {
  * callTool({name, arguments}) and callTool(name, args) shapes.
  */
 export function wrapMcpClient<T extends McpClientLike>(recorder: FlightRecorder, client: T): T {
-  const wrapped: McpClientLike = { ...client };
-  wrapped.callTool = (async (...args: unknown[]) => {
+  // Proxy, not spread: real MCP clients are class instances whose methods
+  // live on the prototype (ping, listResources, connect, …). Spreading
+  // would silently drop them — caught by the official-SDK smoke test.
+  const callTool = async (...args: unknown[]) => {
     const first = args[0] as { name?: string; arguments?: unknown } | string;
     const name = typeof first === "string" ? first : first?.name ?? "unknown";
     const toolArgs = typeof first === "string" ? args[1] : first?.arguments;
     return recorder.tool(name, toolArgs ?? {}, () =>
       (client.callTool as (...a: unknown[]) => Promise<unknown>)(...args));
-  }) as McpClientLike["callTool"];
-  if (client.listTools) {
-    wrapped.listTools = (async (...args: unknown[]) => {
-      const tools = await (client.listTools as (...a: unknown[]) => Promise<unknown>)(...args);
-      recorder.noteToolSchemas(tools);
-      return tools;
-    }) as McpClientLike["listTools"];
-  }
-  return wrapped as T;
+  };
+  const listTools = client.listTools
+    ? async (...args: unknown[]) => {
+        const tools = await (client.listTools as (...a: unknown[]) => Promise<unknown>)(...args);
+        recorder.noteToolSchemas(tools);
+        return tools;
+      }
+    : undefined;
+  return new Proxy(client, {
+    get(target, prop, receiver) {
+      if (prop === "callTool") return callTool;
+      if (prop === "listTools" && listTools) return listTools;
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
 }

@@ -172,6 +172,19 @@ test("wrapMcpClient: callTool shapes + listTools schema hash", async () => {
     { echo: { name: "search", arguments: { q: "x" } } });
 });
 
+test("wrapMcpClient preserves prototype methods of class-instance clients", async () => {
+  class FakeClient {
+    async callTool(req: { name: string; arguments: unknown }) { return { echo: req }; }
+    async listTools() { return { tools: [] }; }
+    async ping() { return "pong"; }
+  }
+  const rec = new FlightRecorder({ mode: "record" });
+  const wrapped = wrapMcpClient(rec, new FakeClient() as never) as FakeClient;
+  assert.equal(await wrapped.ping(), "pong");
+  assert.deepEqual(await wrapped.callTool({ name: "search", arguments: {} }),
+    { echo: { name: "search", arguments: {} } });
+});
+
 test("recorded errors replay as errors", async () => {
   const rec = new FlightRecorder({ mode: "record" });
   await assert.rejects(rec.tool("flaky", {}, async () => { throw new Error("boom"); }), /boom/);
