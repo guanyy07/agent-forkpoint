@@ -176,6 +176,11 @@ refuse rather than going live. After a replay run, call
 `recorder.assertExhausted()` to fail the gate if the agent stopped early
 and never consumed part of the baseline.
 
+Per-call `signal`/`timeoutMs` options bound live calls: a pre-aborted
+signal never executes the tool (and consumes no baseline), a mid-call
+abort/timeout records `aborted` exactly once and throws, and a late
+completion is swallowed rather than double-recorded.
+
 Matching is by canonical request fingerprint (noise-stripped, redacted,
 key-sorted) plus **exact occurrence**, so polling the same tool
 (`pending → done`) replays correctly even when identical calls complete

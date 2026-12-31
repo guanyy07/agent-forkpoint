@@ -16,6 +16,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+      - name: Packaging + export smoke (tarball installs, exports work, drifted write blocked)
+        run: npm run smoke:pack
       - name: Action bundle is up to date
         run: |
           npm run build:action

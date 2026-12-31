@@ -50,7 +50,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "build:action": "esbuild src/cli.ts --bundle --platform=node --format=esm --target=node20 --outfile=action/forkpoint.mjs",
     "bench": "npm run build && node scripts/bench.mjs",
-    "demo:report": "npm run build && node scripts/demo-report.mjs"
+    "demo:report": "npm run build && node scripts/demo-report.mjs",
+    "smoke:pack": "node scripts/smoke-pack.mjs"
   },
   "sideEffects": false,
   "type": "module",

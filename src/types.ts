@@ -86,6 +86,23 @@ export interface CallOptions {
   parentId?: string;
   attempt?: number;
   parallelGroupId?: string;
+  /**
+   * Cancellation for this call. Already-aborted at dispatch: throws
+   * AbortError before anything runs — no live call, no baseline
+   * consumption, no event recorded. Aborting mid-live-call records
+   * `status: "aborted"` and throws AbortError; a live function that
+   * ignores the signal may still finish in the background (its late
+   * settlement is swallowed, never double-recorded), so pass the
+   * signal into the function itself when it supports one.
+   */
+  signal?: AbortSignal;
+  /**
+   * Live-call deadline in ms. On expiry the call records
+   * `status: "aborted"` and throws a TimeoutError; same late-settlement
+   * rule as `signal`. Replay is synchronous and ignores the deadline
+   * (the pre-aborted `signal` check still applies).
+   */
+  timeoutMs?: number;
 }
 
 /**
@@ -95,12 +112,16 @@ export interface CallOptions {
  * sinks. It receives a copy — mutating it cannot alter the cassette —
  * and it cannot veto or transform calls: policy belongs in your agent,
  * fail-closed replay semantics are not plugin-overridable. Observer
- * errors are swallowed (warned once) so a broken metrics hook can
- * never break the agent or mask a completed side effect as a failure.
+ * errors — synchronous throws and rejected promises from async
+ * observers alike — are swallowed (warned once per interceptor) so a
+ * broken metrics hook can never break the agent, crash the process
+ * with an unhandled rejection, or mask a completed side effect as a
+ * failure. Observers are not awaited: a slow observer never delays
+ * the agent, and event delivery order is dispatch order.
  */
 export interface RecorderInterceptor {
   name?: string;
-  onEvent?(event: Readonly<TraceEvent>): void;
+  onEvent?(event: Readonly<TraceEvent>): void | Promise<void>;
 }
 
 export interface RecorderOptions {

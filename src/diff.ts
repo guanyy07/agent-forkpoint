@@ -408,6 +408,11 @@ export function diffHtml(diff: TraceDiff, a: Trace, b: Trace, opts: DiffHtmlOpti
   const hiddenCount = diff.entries.length - shown.length;
   const downstreamCount = diff.entries.filter((e) => e.downstream).length;
   const report = diffReport(diff, a, b);
+  // The frozen diffReport shape, embedded for copy/paste into issues and
+  // dashboards. Capped: a huge trace's full JSON belongs in --json, not
+  // inlined into an HTML artifact someone attaches to a PR.
+  const reportJson = JSON.stringify(report, null, 2);
+  const embedJson = reportJson.length <= 65536;
   const stat = (k: string, v: string | number) =>
     `<div class="stat"><span class="stat-v">${esc(String(v))}</span><span class="stat-k">${esc(k)}</span></div>`;
   const rows = shown.map(([e, i]) => {
@@ -489,6 +494,11 @@ ${downstreamCount ? `<button type="button" id="toggle-cascade" aria-expanded="tr
 ${rows}
 </tbody></table>
 ${hiddenCount > 0 ? `<p class="sub">… ${hiddenCount} more row(s) not rendered (maxRows=${maxRows}); use --json / diffReport for the full entry list.</p>` : ""}
+${embedJson
+    ? `<details id="json-report"><summary>JSON report (diffReport — same shape as <code>forkpoint diff --json</code>)</summary>` +
+      `<p><button type="button" id="copy-json">Copy JSON</button> <span class="sub" id="copy-status" aria-live="polite"></span></p>` +
+      `<pre id="json-report-body">${esc(reportJson)}</pre></details>`
+    : `<p class="sub">JSON report omitted from this page (${reportJson.length} chars); use <code>forkpoint diff --json</code>.</p>`}
 <script>
 (function(){
 "use strict";
@@ -510,6 +520,14 @@ document.getElementById("expand-all").addEventListener("click",function(){
 document.querySelectorAll("details").forEach(function(d){d.open=true;});});
 document.getElementById("collapse-all").addEventListener("click",function(){
 document.querySelectorAll("details").forEach(function(d){d.open=false;});});
+var copyBtn=document.getElementById("copy-json");
+if(copyBtn)copyBtn.addEventListener("click",function(){
+var text=document.getElementById("json-report-body").textContent;
+var status=document.getElementById("copy-status");
+function done(ok){status.textContent=ok?"copied":"copy failed — select the text manually";}
+if(navigator.clipboard&&navigator.clipboard.writeText){
+navigator.clipboard.writeText(text).then(function(){done(true);},function(){done(false);});
+}else done(false);});
 document.getElementById("theme").addEventListener("click",function(){
 var cur=document.documentElement.getAttribute("data-theme");
 var dark=cur?cur==="dark":window.matchMedia("(prefers-color-scheme: dark)").matches;

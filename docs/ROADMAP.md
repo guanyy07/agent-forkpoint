@@ -194,7 +194,12 @@ Goal: let others extend capture without forking core.
       (`listTools` from recorded header schemas), `assertExhausted`,
       wrapFetch fidelity (Request method, anchored URL matching, Gemini
       streaming, non-JSON/204 replay, non-string body fail-loud),
-      `accept` secret gate, CLI clobber/escape fixes. 116 tests.
+      `accept` secret gate, CLI clobber/escape fixes.
+- [x] Stability contract + packaging smoke + diffReport freeze:
+      signal/timeout semantics, async-interceptor safety, reference
+      isolation, recording-failure distinction; `smoke:pack` clean-
+      consumer tarball verification in CI; diffReport shape pinned,
+      embedded copyable in diffHtml. 127 tests.
 - [ ] Docs site or single-page docs: quickstart, CI recipes, migration,
       FAQ ("why not promptfoo/langfuse"), honest comparison table.
 - [ ] Real-user evidence: ≥3 external repos using the Action, issues

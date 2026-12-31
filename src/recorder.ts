@@ -60,6 +60,17 @@ function isAbortError(err: unknown): boolean {
   return err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError");
 }
 
+/**
+ * Deep copy for values crossing the recorder boundary (interceptor
+ * copies, replayed responses). structuredClone first; JSON round-trip
+ * next (drops functions/symbols rather than leaking shared references);
+ * identity only as a last resort for uncloneable values.
+ */
+function cloneValue<T>(value: T): T {
+  try { return structuredClone(value); } catch { /* fall through */ }
+  try { return JSON.parse(JSON.stringify(value)) as T; } catch { return value; }
+}
+
 export class FlightRecorder {
   readonly mode: Mode;
   private opts: RecorderOptions;
@@ -370,15 +381,24 @@ export class FlightRecorder {
 
   private emit(event: TraceEvent): void {
     for (const interceptor of this.opts.interceptors ?? []) {
-      try {
-        let copy: TraceEvent;
-        try { copy = structuredClone(event); } catch { copy = { ...event }; }
-        interceptor.onEvent?.(copy);
-      } catch (err) {
+      const warn = (err: unknown) => {
         if (!this.warnedInterceptors.has(interceptor)) {
           this.warnedInterceptors.add(interceptor);
           console.warn(`[forkpoint] interceptor${interceptor.name ? ` "${interceptor.name}"` : ""} threw and was ignored: ${err instanceof Error ? err.message : String(err)}`);
         }
+      };
+      try {
+        // Deep copy: mutating the observed event must never reach the
+        // cassette, even when structuredClone cannot handle the value.
+        const result = interceptor.onEvent?.(cloneValue(event));
+        // Async observers are not awaited, but their rejections are
+        // swallowed too — an unhandled rejection would crash the agent
+        // for a metrics hook's mistake.
+        if (result && typeof (result as Promise<void>).catch === "function") {
+          (result as Promise<void>).catch(warn);
+        }
+      } catch (err) {
+        warn(err);
       }
     }
   }
@@ -390,7 +410,7 @@ export class FlightRecorder {
       ...(ctx.label.tool ? { tool: ctx.label.tool } : {}),
       ...(ctx.label.model ? { model: ctx.label.model } : {}),
       matchKey: ctx.matchKey, occurrence: ctx.occurrence, ...ctx.identity,
-      request: ctx.prepared, response: recorded.response,
+      request: ctx.prepared, response: cloneValue(recorded.response),
       status: recorded.status, durationMs: 0, replayed: true,
       ...(recorded.usage ? { usage: recorded.usage } : {}),
     };
@@ -425,6 +445,18 @@ export class FlightRecorder {
     encode: (value: T) => unknown,
     callOpts: CallOptions = {},
   ): Promise<T> {
+    // Pre-aborted: nothing runs, nothing is consumed, nothing is
+    // recorded, no seq is burned. A write tool must never execute
+    // because the caller forgot to check its own signal.
+    if (callOpts.signal?.aborted) {
+      throw callOpts.signal.reason instanceof Error
+        ? callOpts.signal.reason
+        : new DOMException("The operation was aborted", "AbortError");
+    }
+    if (callOpts.timeoutMs !== undefined &&
+        (!Number.isFinite(callOpts.timeoutMs) || callOpts.timeoutMs < 0)) {
+      throw new Error(`timeoutMs must be a finite number >= 0, got ${String(callOpts.timeoutMs)}`);
+    }
     const ctx = this.beginCall(kind, label, request, callOpts);
     if (!liveEnabled) {
       const recorded = this.matchBaseline(ctx);
@@ -436,7 +468,9 @@ export class FlightRecorder {
       if (recorded.status === "aborted") {
         throw new DOMException("The operation was aborted", "AbortError");
       }
-      return decode(recorded.response);
+      // Clone: mutating the replayed result must not rewrite the
+      // baseline cassette or the candidate event that references it.
+      return decode(cloneValue(recorded.response));
     }
 
     if (this.inFlight.has(ctx.matchKey) && ctx.callId === undefined && !this.warnedConcurrent.has(ctx.matchKey)) {
@@ -445,14 +479,29 @@ export class FlightRecorder {
     }
     this.inFlight.set(ctx.matchKey, (this.inFlight.get(ctx.matchKey) ?? 0) + 1);
     try {
-      const value = await live();
-      this.pushLive(ctx, encode(value), "ok");
+      const value = await this.runLive(live, callOpts);
+      try {
+        this.pushLive(ctx, encode(value), "ok");
+      } catch (recordErr) {
+        // The live call succeeded — possibly a write. Never mask that
+        // as an ordinary failure the caller might blindly retry.
+        throw new Error(
+          `[forkpoint] live ${kind} call succeeded but recording it failed: ` +
+          `${recordErr instanceof Error ? recordErr.message : String(recordErr)}. ` +
+          "The side effect may already have happened; do not retry blindly.",
+          { cause: recordErr });
+      }
       return value;
     } catch (err) {
+      // Recording-failure errors above already carry their context and
+      // must not be re-recorded as a live-call error.
+      if (err instanceof Error && err.message.startsWith("[forkpoint] live ")) throw err;
       const aborted = isAbortError(err);
-      this.pushLive(ctx,
-        { error: err instanceof Error ? err.message : String(err) },
-        aborted ? "aborted" : "error");
+      try {
+        this.pushLive(ctx,
+          { error: err instanceof Error ? err.message : String(err) },
+          aborted ? "aborted" : "error");
+      } catch { /* recording an error must never mask the original error */ }
       throw err;
     } finally {
       const leftInFlight = (this.inFlight.get(ctx.matchKey) ?? 1) - 1;
@@ -460,6 +509,43 @@ export class FlightRecorder {
       else this.inFlight.set(ctx.matchKey, leftInFlight);
       this.endImplicit(ctx);
     }
+  }
+
+  /**
+   * Run a live call under the caller's signal/timeout. Whichever
+   * settles first wins; a late live settlement after abort/timeout is
+   * swallowed (no double record, no unhandled rejection). The live
+   * function itself is only cancelled if it honors the signal — the
+   * recorder cannot reach inside it.
+   */
+  private runLive<T>(live: () => Promise<T>, callOpts: CallOptions): Promise<T> {
+    const { signal, timeoutMs } = callOpts;
+    if (!signal && timeoutMs === undefined) return live();
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        fn();
+      };
+      const onAbort = () => finish(() => reject(
+        signal?.reason instanceof Error
+          ? signal.reason
+          : new DOMException("The operation was aborted", "AbortError")));
+      const timer = timeoutMs === undefined ? undefined : setTimeout(
+        () => finish(() => reject(new DOMException(
+          `The operation timed out after ${timeoutMs}ms`, "TimeoutError"))),
+        timeoutMs);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      // Promise.resolve().then: a synchronous throw from live() becomes
+      // a rejection on the same path as an async failure.
+      Promise.resolve().then(live).then(
+        (v) => finish(() => resolve(v)),
+        (e: unknown) => finish(() => reject(e)), // original rejection value preserved
+      );
+    });
   }
 
   /**

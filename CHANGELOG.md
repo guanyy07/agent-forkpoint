@@ -2,6 +2,20 @@
 
 ## 0.4.0 — unreleased (Roadmap Phase 6 hardening)
 
+- Stability contract (multi-AI discussion order ①②④): `CallOptions`
+  gains `signal`/`timeoutMs` — pre-aborted calls never execute or
+  consume baseline, mid-call abort/timeout records `aborted` exactly
+  once, late settlement swallowed. Async interceptor rejections are
+  swallowed (warned once) instead of crashing via unhandled rejection;
+  interceptor copies and replayed results are deep copies that cannot
+  rewrite cassettes; recording failure after a live success throws a
+  distinct do-not-retry-blindly error instead of masking a completed
+  write. `npm run smoke:pack` verifies the publish tarball from a
+  clean consumer (exports, record→replay, drifted-write exception
+  blocking, bin) and runs in CI. `diffReport` shape is frozen and
+  pinned by a contract test; `diffHtml` embeds it (≤64 KiB) with a
+  copy button. 127 tests.
+
 - Gate-trustworthiness pass (multi-AI review: Gemini prioritized,
   DeepSeek generated boundary cases, curated): streamed tool calls are
   now semantics — `aggregateSSE` aggregates OpenAI `delta.tool_calls`

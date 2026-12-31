@@ -52,7 +52,13 @@ listed here is internal and may change in any release.
   `DiffHtmlOptions`: `title`, `baselineLabel`, `candidateLabel`,
   `maxRows`, `theme`.
 - `diffReport(diff, a, b)` — JSON-serializable verdict + inspections +
-  entries (no request/response bodies).
+  entries (no request/response bodies). **Shape frozen**: top-level
+  keys are exactly `verdict / firstFork / summary / tokenDeltaPct /
+  baseline / candidate / entries`; entry keys are drawn only from
+  `status / severity / label / aIndex / bIndex / differingPaths /
+  downstream`. A contract test pins this; new fields need a major bump
+  or a new function, never silent shape drift. `diffHtml` embeds this
+  report (≤64 KiB) with a copy button — same shape as `diff --json`.
 - `inspectTrace(trace)` → `TraceInspection` aggregates;
   `verifyTrace(trace)` / `verifyTraceText(text)` → `VerifyResult`
   (secret-shaped values + un-redacted secret-named keys; findings
@@ -130,9 +136,36 @@ listed here is internal and may change in any release.
 2. Remove only in a major release.
 3. Cassette readers never drop a schema version in a minor release.
 
+## Stability contract (error / timeout / concurrency semantics)
+
+- **Live-call errors**: sync throws and non-Error rejections from
+  `tool()`/`llm()`/`wrapTool`/`wrapLlm` functions are recorded as
+  `status: "error"` (AbortError/TimeoutError as `"aborted"`) and the
+  original thrown value is rethrown unchanged.
+- **Recording failure after live success** (e.g. circular response):
+  throws a distinct `[forkpoint] live … call succeeded but recording
+  it failed … do not retry blindly` error — a completed side effect is
+  never masked as an ordinary failure, and no half-recorded event is
+  left behind. Recording an error never masks the original error.
+- **Timeout / interrupt** (`CallOptions.signal` / `timeoutMs`):
+  pre-aborted signal throws before anything runs — no live call, no
+  baseline consumption, no event, no seq burned. Mid-call abort/timeout
+  records `status: "aborted"` exactly once and throws
+  AbortError/TimeoutError; late live settlement is swallowed (no
+  double record, no unhandled rejection). The recorder cannot cancel a
+  function that ignores the signal — pass it into the function.
+- **Reference isolation**: replayed results and interceptor copies are
+  deep copies; mutating them cannot rewrite the baseline cassette, the
+  candidate trace, or the recorded event.
+- **Packaging**: `npm run smoke:pack` packs the publish tarball,
+  installs it into a clean directory, and verifies the export surface,
+  record→replay, exception blocking (drifted write never executes),
+  and the `forkpoint` bin. CI runs it on Node 20/22.
+
 ## Not yet stable
 
 - `RecorderOptions.interceptors` / `RecorderInterceptor.onEvent` —
-  experimental observer hook (redacted copies, errors swallowed,
+  experimental observer hook (redacted deep copies, sync and async
+  errors swallowed with one warning, observers not awaited,
   no veto/transform). Shape may change in minor releases.
 - Snapshot providers (Phase 3, evidence-gated).
