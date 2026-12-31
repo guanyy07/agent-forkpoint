@@ -72,6 +72,23 @@ function lcsPairs(a0: TraceEvent[], b0: TraceEvent[]): Array<[number, number]> {
   for (let i = hiA, j = hiB; i < a0.length; i++, j++) tail.push([i, j]);
   const a = a0.slice(lo, hiA), b = b0.slice(lo, hiB);
   const n = a.length, m = b.length;
+  // DoS ceiling: a fully-rewritten 20k-event trace would allocate a
+  // 20k x 20k DP table. Past the ceiling, degrade to greedy linear
+  // alignment (label queues) — verdicts stay conservative (unmatched
+  // steps surface as added/removed) instead of OOMing CI.
+  if (n * m > 4_000_000) {
+    const queues = new Map<string, number[]>();
+    b.forEach((e, j) => { const q = queues.get(alignKey(e)) ?? []; q.push(j); queues.set(alignKey(e), q); });
+    const greedy: Array<[number, number]> = [...head];
+    let lastJ = -1;
+    a.forEach((e, i) => {
+      const q = queues.get(alignKey(e));
+      while (q && q.length > 0 && q[0]! <= lastJ) q.shift();
+      if (q && q.length > 0) { lastJ = q.shift()!; greedy.push([lo + i, lo + lastJ]); }
+    });
+    greedy.push(...tail);
+    return greedy;
+  }
   const dp: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
   for (let i = n - 1; i >= 0; i--) {
     for (let j = m - 1; j >= 0; j--) {
@@ -137,18 +154,34 @@ export function diffTraces(a: Trace, b: Trace, opts: { writeTools?: string[] } =
   // group — sibling reordering is not blanket-exempt, because completion
   // order can carry real side-effect semantics (write-then-read races).
   const reordered = new Set<number>(); // baseline indices
-  for (let p = 0; p < pairs.length; p++) {
-    for (let q = p + 1; q < pairs.length; q++) {
-      const [ai, bi] = pairs[p]!, [aj, bj] = pairs[q]!;
-      if (bi < bj) continue; // same relative order
-      const ea1 = a.events[ai]!, ea2 = a.events[aj]!;
-      const eb1 = b.events[bi]!, eb2 = b.events[bj]!;
-      const exempt =
-        ea1.parallelGroupId !== undefined &&
-        ea1.parallelGroupId === ea2.parallelGroupId &&
-        eb1.parallelGroupId === ea1.parallelGroupId &&
-        eb2.parallelGroupId === ea1.parallelGroupId;
-      if (!exempt) { reordered.add(ai); reordered.add(aj); }
+  const anyParallel = pairs.some(([ai, bi]) =>
+    a.events[ai]!.parallelGroupId !== undefined || b.events[bi]!.parallelGroupId !== undefined);
+  if (!anyParallel) {
+    // A pair is reordered iff some earlier pair has a larger bIndex or
+    // some later pair has a smaller one: prefix-max / suffix-min, O(n).
+    const prefixMax: number[] = [];
+    let run = -Infinity;
+    for (const [, bi] of pairs) { prefixMax.push(run); run = Math.max(run, bi); }
+    run = Infinity;
+    const suffixMin: number[] = new Array(pairs.length);
+    for (let i = pairs.length - 1; i >= 0; i--) { suffixMin[i] = run; run = Math.min(run, pairs[i]![1]); }
+    pairs.forEach(([ai, bi], i) => {
+      if (prefixMax[i]! > bi || suffixMin[i]! < bi) reordered.add(ai);
+    });
+  } else {
+    for (let p = 0; p < pairs.length; p++) {
+      for (let q = p + 1; q < pairs.length; q++) {
+        const [ai, bi] = pairs[p]!, [aj, bj] = pairs[q]!;
+        if (bi < bj) continue;
+        const ea1 = a.events[ai]!, ea2 = a.events[aj]!;
+        const eb1 = b.events[bi]!, eb2 = b.events[bj]!;
+        const exempt =
+          ea1.parallelGroupId !== undefined &&
+          ea1.parallelGroupId === ea2.parallelGroupId &&
+          eb1.parallelGroupId === ea1.parallelGroupId &&
+          eb2.parallelGroupId === ea1.parallelGroupId;
+        if (!exempt) { reordered.add(ai); reordered.add(aj); }
+      }
     }
   }
 
@@ -188,10 +221,13 @@ export function diffTraces(a: Trace, b: Trace, opts: { writeTools?: string[] } =
   });
   // Baseline order for matched/removed; added steps slot in by candidate
   // position relative to the matched candidate indices around them.
+  const sortedB = pairs.map(([, bj]) => bj).sort((x, y) => x - y);
   const sortKey = (e: DiffEntry): number => {
     if (e.aIndex !== undefined) return e.aIndex;
-    const before = pairs.filter(([, bj]) => bj < (e.bIndex ?? 0)).length;
-    return before - 0.5 + (e.bIndex ?? 0) / 10000;
+    const target = e.bIndex ?? 0;
+    let lo = 0, hi = sortedB.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (sortedB[mid]! < target) lo = mid + 1; else hi = mid; }
+    return lo - 0.5 + target / 10000;
   };
   entries.sort((x, y) => sortKey(x) - sortKey(y));
 
@@ -215,16 +251,22 @@ export function diffTraces(a: Trace, b: Trace, opts: { writeTools?: string[] } =
   };
 }
 
+/** Neutralize cassette-controlled text for Markdown (PR comments). */
+function mdSafe(s: string): string {
+  return s.replace(/[\r\n]+/g, " ").replace(/`/g, "'").replace(/\|/g, "\\|")
+    .replace(/\[/g, "\\[").replace(/\]/g, "\\]").slice(0, 300);
+}
+
 export function diffMarkdown(diff: TraceDiff, aName = "baseline", bName = "candidate"): string {
   const lines: string[] = [];
-  lines.push(`## Trajectory diff: ${aName} → ${bName}`);
+  lines.push(`## Trajectory diff: ${mdSafe(aName)} → ${mdSafe(bName)}`);
   lines.push("");
   if (diff.firstFork === null) {
     lines.push(`✅ **Identical trajectory** (${diff.summary.same} steps). No fork point.`);
   } else {
     const fork = diff.entries[diff.firstFork]!;
-    lines.push(`🔀 **First fork at step ${diff.firstFork}**: \`${fork.label}\` — ${fork.status}` +
-      (fork.differingPaths?.length ? ` (differs at ${fork.differingPaths.map((p) => `\`${p}\``).join(", ")})` : "") +
+    lines.push(`🔀 **First fork at step ${diff.firstFork}**: \`${mdSafe(fork.label)}\` — ${fork.status}` +
+      (fork.differingPaths?.length ? ` (differs at ${fork.differingPaths.map((p) => `\`${mdSafe(p)}\``).join(", ")})` : "") +
       ` [${fork.severity.toUpperCase()}]`);
     lines.push("");
     lines.push(`Verdict: **${diff.verdict}** · same ${diff.summary.same} · arg-drift ${diff.summary["arg-drift"]} · ` +
@@ -236,14 +278,15 @@ export function diffMarkdown(diff: TraceDiff, aName = "baseline", bName = "candi
     lines.push("|---|------|--------|----------|------|");
     diff.entries.forEach((e, i) => {
       if (e.status === "same" && i !== diff.firstFork) return;
-      lines.push(`| ${i} | \`${e.label}\` | ${e.status} | ${e.severity} | ${i === diff.firstFork ? "**ROOT FORK**" : e.downstream ? "downstream" : ""} |`);
+      lines.push(`| ${i} | \`${mdSafe(e.label)}\` | ${e.status} | ${e.severity} | ${i === diff.firstFork ? "**ROOT FORK**" : e.downstream ? "downstream" : ""} |`);
     });
   }
   return lines.join("\n") + "\n";
 }
 
 function esc(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
 /** Single self-contained HTML report — no server, no external assets. */
@@ -251,8 +294,8 @@ export function diffHtml(diff: TraceDiff, a: Trace, b: Trace): string {
   const rows = diff.entries.map((e, i) => {
     const cls = e.status === "same" ? "same" : e.severity;
     const fork = i === diff.firstFork ? " ⬅ FIRST FORK" : e.downstream ? " (downstream)" : "";
-    return `<tr class="${cls}"><td>${i}</td><td><code>${esc(e.label)}</code></td><td>${e.status}${fork}</td>` +
-      `<td>${e.severity}</td><td>${esc((e.differingPaths ?? []).join(", "))}</td></tr>`;
+    return `<tr class="${cls}"><td>${i}</td><td><code>${esc(e.label)}</code></td><td>${esc(e.status)}${fork}</td>` +
+      `<td>${esc(e.severity)}</td><td>${esc((e.differingPaths ?? []).join(", "))}</td></tr>`;
   }).join("\n");
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Trajectory diff — ${esc(diff.verdict)}</title>

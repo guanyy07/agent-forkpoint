@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, readFileSync, writeFileSync, realpathSync, existsSync, renameSync } from "node:fs";
+import { resolve } from "node:path";
 import { diffHtml, diffMarkdown, diffTraces } from "./diff.js";
 import { scanSecrets } from "./normalize.js";
 import { migrateTrace, readTrace, serializeTrace } from "./store.js";
@@ -24,17 +25,55 @@ function fail(msg: string): never {
   process.exit(2);
 }
 
+const ALLOWED_FLAGS: Record<string, { bool: string[]; value: string[] }> = {
+  diff: { bool: ["--md"], value: ["--html", "--fail-on"] },
+  inspect: { bool: [], value: [] },
+  verify: { bool: [], value: [] },
+  accept: { bool: [], value: [] },
+  migrate: { bool: [], value: [] },
+  matrix: { bool: ["--json"], value: ["--fail-on"] },
+};
+
+function sameFile(a: string, b: string): boolean {
+  const ra = existsSync(a) ? realpathSync(a) : resolve(a);
+  const rb = existsSync(b) ? realpathSync(b) : resolve(b);
+  return ra === rb;
+}
+
 function main(argv: string[]): void {
   const [cmd, ...rest] = argv;
+  // Strict flag parsing: a typo'd --fial-on must fail loudly (exit 2),
+  // never silently downgrade a CI gate to warn-only.
+  const spec = cmd ? ALLOWED_FLAGS[cmd] : undefined;
   const positional: string[] = [];
-  for (let i = 0; i < rest.length; i++) {
-    const a = rest[i]!;
-    if (a === "--html" || a === "--fail-on") { i++; continue; }
-    if (!a.startsWith("--")) positional.push(a);
+  const flags = new Map<string, string | true>();
+  if (spec) {
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i]!;
+      if (a === "--") { positional.push(...rest.slice(i + 1)); break; }
+      if (spec.bool.includes(a)) {
+        if (flags.has(a)) fail(`duplicate flag ${a}`);
+        flags.set(a, true);
+      } else if (spec.value.includes(a)) {
+        if (flags.has(a)) fail(`duplicate flag ${a}`);
+        const v = rest[i + 1];
+        if (v === undefined || v.startsWith("--")) fail(`flag ${a} needs a value`);
+        flags.set(a, v); i++;
+      } else if (a.startsWith("--")) {
+        fail(`unknown flag ${a} for command "${cmd}" (typo? refusing to guess)`);
+      } else positional.push(a);
+    }
   }
   const flag = (name: string) => {
-    const i = rest.indexOf(name);
-    return i === -1 ? undefined : rest[i + 1];
+    const v = flags.get(name);
+    return typeof v === "string" ? v : undefined;
+  };
+  const failOnChecked = (fallback: string): string => {
+    const v = flag("--fail-on") ?? fallback;
+    if (v !== "fatal" && v !== "warn" && v !== "never") {
+      fail(`--fail-on must be fatal|warn|never, got "${v}"`);
+    }
+    return v;
   };
 
   if (!cmd || cmd === "--help" || cmd === "-h") { console.log(HELP); return; }
@@ -43,13 +82,16 @@ function main(argv: string[]): void {
     if (cmd === "diff") {
       const [aPath, bPath] = positional;
       if (!aPath || !bPath) fail("usage: forkpoint diff <baseline.jsonl> <candidate.jsonl>");
+      const failOn = failOnChecked("fatal");
       const a = readTrace(aPath), b = readTrace(bPath);
       const diff = diffTraces(a, b);
       const htmlOut = flag("--html");
+      if (htmlOut && (sameFile(htmlOut, aPath) || sameFile(htmlOut, bPath))) {
+        fail("--html output must not overwrite an input trace");
+      }
       if (htmlOut) writeFileSync(htmlOut, diffHtml(diff, a, b));
-      if (rest.includes("--md") || !htmlOut) process.stdout.write(diffMarkdown(diff, aPath, bPath));
+      if (flags.has("--md") || !htmlOut) process.stdout.write(diffMarkdown(diff, aPath, bPath));
       if (htmlOut) console.error(`HTML report written to ${htmlOut}`);
-      const failOn = flag("--fail-on") ?? "fatal";
       const bad = failOn === "never" ? false
         : failOn === "warn" ? diff.verdict !== "identical"
         : diff.verdict === "fatal-drift";
@@ -78,6 +120,7 @@ function main(argv: string[]): void {
     } else if (cmd === "accept") {
       const [candidate, baseline] = positional;
       if (!candidate || !baseline) fail("usage: forkpoint accept <candidate.jsonl> <baseline.jsonl>");
+      if (sameFile(candidate, baseline)) fail("accept: candidate and baseline are the same file");
       readTrace(candidate); // validate before promoting
       copyFileSync(candidate, baseline);
       console.log(`baseline updated: ${baseline} ← ${candidate} (review the diff before committing)`);
@@ -86,13 +129,17 @@ function main(argv: string[]): void {
       if (!path) fail("usage: forkpoint migrate <trace.jsonl> [out.jsonl]");
       const trace = readTrace(path);
       if (trace.header.schemaVersion === 2) { console.log(`${path} is already schema v2`); return; }
-      writeFileSync(out ?? path, serializeTrace(migrateTrace(trace)));
+      const target = out ?? path;
+      const tmp = `${target}.forkpoint-tmp`;
+      writeFileSync(tmp, serializeTrace(migrateTrace(trace)));
+      renameSync(tmp, target);
       console.log(`migrated ${path} schema v1 -> v2${out ? ` (${out})` : ""}; seq semantics annotated as completion order`);
     } else if (cmd === "matrix") {
       const [basePath, ...specs] = positional;
       if (!basePath || specs.length === 0) {
         fail("usage: forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>...");
       }
+      const failOn = failOnChecked("never");
       const baseline = readTrace(basePath);
       const candidates = specs.map((spec) => {
         const eq = spec.indexOf("=");
@@ -100,9 +147,8 @@ function main(argv: string[]): void {
         return { label: spec.slice(0, eq), trace: readTrace(spec.slice(eq + 1)) };
       });
       const rows = matrixReport(baseline, candidates);
-      if (rest.includes("--json")) console.log(JSON.stringify(rows, null, 2));
+      if (flags.has("--json")) console.log(JSON.stringify(rows, null, 2));
       else process.stdout.write(matrixMarkdown(rows, basePath));
-      const failOn = flag("--fail-on") ?? "never";
       const bad = failOn === "warn" ? rows.some((r) => r.verdict !== "identical")
         : failOn === "fatal" ? rows.some((r) => r.verdict === "fatal-drift")
         : false;

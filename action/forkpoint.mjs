@@ -1,31 +1,83 @@
 #!/usr/bin/env node
 
 // src/cli.ts
-import { copyFileSync, readFileSync as readFileSync2, writeFileSync as writeFileSync2 } from "node:fs";
+import { copyFileSync, readFileSync as readFileSync2, writeFileSync as writeFileSync2, realpathSync, existsSync, renameSync } from "node:fs";
+import { resolve } from "node:path";
 
 // src/normalize.ts
-function canonical(value) {
-  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  const obj = value;
-  const keys = Object.keys(obj).filter((k) => obj[k] !== void 0).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonical(obj[k])}`).join(",")}}`;
+var MAX_DEPTH = 256;
+function guardDepth(depth) {
+  if (depth > MAX_DEPTH) throw new Error(`value nested deeper than ${MAX_DEPTH} levels (refusing to process)`);
 }
+function canonical(value) {
+  return canonicalInner(value, 0, /* @__PURE__ */ new Set());
+}
+function canonicalInner(value, depth, seen) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  guardDepth(depth);
+  if (seen.has(value)) throw new Error("circular structure cannot be canonicalized");
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) return `[${value.map((v) => canonicalInner(v, depth + 1, seen)).join(",")}]`;
+    const obj = value;
+    let keys = Object.keys(obj);
+    let sorted = true;
+    for (let i = 0; i < keys.length; i++) {
+      if (obj[keys[i]] === void 0 || i > 0 && keys[i - 1] > keys[i]) {
+        sorted = false;
+        break;
+      }
+    }
+    if (!sorted) keys = keys.filter((k) => obj[k] !== void 0).sort();
+    let out = "{";
+    for (let i = 0; i < keys.length; i++) {
+      if (i > 0) out += ",";
+      out += `${JSON.stringify(keys[i])}:${canonicalInner(obj[keys[i]], depth + 1, seen)}`;
+    }
+    return out + "}";
+  } finally {
+    seen.delete(value);
+  }
+}
+var SECRET_VALUE = new RegExp([
+  String.raw`([Bb][Ee][Aa][Rr][Ee][Rr]\s+|[Bb][Aa][Ss][Ii][Cc]\s+)[A-Za-z0-9._\-+/=]{8,}`,
+  String.raw`sk-[A-Za-z0-9_\-]{8,}`,
+  String.raw`gh[pousr]_[A-Za-z0-9]{8,}`,
+  String.raw`github_pat_[A-Za-z0-9_]{8,}`,
+  String.raw`glpat-[A-Za-z0-9_\-]{8,}`,
+  String.raw`AKIA[0-9A-Z]{12,}`,
+  String.raw`AIza[A-Za-z0-9_\-]{10,}`,
+  String.raw`xox[baprs]-[A-Za-z0-9\-]{8,}`,
+  String.raw`npm_[A-Za-z0-9]{8,}`,
+  String.raw`pypi-[A-Za-z0-9_\-]{8,}`,
+  String.raw`eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}`,
+  String.raw`-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----`,
+  String.raw`([a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:)[^\s/@]+@`
+].join("|"), "g");
 function differingPaths(a, b, path = "", depth = 0) {
-  if (canonical(a) === canonical(b)) return [];
+  if (a === b) return [];
   if (depth > 3 || a === null || b === null || typeof a !== "object" || typeof b !== "object") {
-    return [path || "(root)"];
+    return canonical(a) === canonical(b) ? [] : [path || "(root)"];
   }
   const ao = a;
   const bo = b;
   const keys = /* @__PURE__ */ new Set([...Object.keys(ao), ...Object.keys(bo)]);
   const out = [];
-  for (const k of keys) out.push(...differingPaths(ao[k], bo[k], path ? `${path}.${k}` : k, depth + 1));
+  for (const k of keys) {
+    out.push(...differingPaths(ao[k], bo[k], path ? `${path}.${k}` : k, depth + 1));
+    if (out.length >= 12) break;
+  }
   return out.slice(0, 12);
 }
-var SECRET_SCAN = /Bearer\s+[A-Za-z0-9._\-+/=]{16,}|sk-[A-Za-z0-9_\-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}/g;
+var SECRET_SCAN = new RegExp(
+  SECRET_VALUE.source.replaceAll("{8,}", "{16,}").replaceAll("{10,}", "{20,}").replaceAll("{12,}", "{16,}").replace(String.raw`xox[baprs]-[A-Za-z0-9\-]{16,}`, String.raw`xox[baprs]-[A-Za-z0-9\-]{8,}`).replace(String.raw`npm_[A-Za-z0-9]{16,}`, String.raw`npm_[A-Za-z0-9]{8,}`),
+  "g"
+);
 function scanSecrets(text) {
-  return [...text.matchAll(SECRET_SCAN)].map((m) => `${m[0].slice(0, 6)}\u2026(${m[0].length} chars)`);
+  const decoded = text.replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+  const haystack = decoded === text ? text : `${text}
+${decoded}`;
+  return [...haystack.matchAll(SECRET_SCAN)].filter((m) => !m[0].includes("[REDACTED:")).map((m) => `${m[0].slice(0, 6)}\u2026(${m[0].length} chars)`);
 }
 
 // src/diff.ts
@@ -74,6 +126,26 @@ function lcsPairs(a0, b0) {
   for (let i2 = hiA, j2 = hiB; i2 < a0.length; i2++, j2++) tail.push([i2, j2]);
   const a = a0.slice(lo, hiA), b = b0.slice(lo, hiB);
   const n = a.length, m = b.length;
+  if (n * m > 4e6) {
+    const queues = /* @__PURE__ */ new Map();
+    b.forEach((e, j2) => {
+      const q = queues.get(alignKey(e)) ?? [];
+      q.push(j2);
+      queues.set(alignKey(e), q);
+    });
+    const greedy = [...head];
+    let lastJ = -1;
+    a.forEach((e, i2) => {
+      const q = queues.get(alignKey(e));
+      while (q && q.length > 0 && q[0] <= lastJ) q.shift();
+      if (q && q.length > 0) {
+        lastJ = q.shift();
+        greedy.push([lo + i2, lo + lastJ]);
+      }
+    });
+    greedy.push(...tail);
+    return greedy;
+  }
   const dp = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
   for (let i2 = n - 1; i2 >= 0; i2--) {
     for (let j2 = m - 1; j2 >= 0; j2--) {
@@ -128,16 +200,35 @@ function diffTraces(a, b, opts = {}) {
   }
   pairs.sort((p, q) => p[0] - q[0]);
   const reordered = /* @__PURE__ */ new Set();
-  for (let p = 0; p < pairs.length; p++) {
-    for (let q = p + 1; q < pairs.length; q++) {
-      const [ai, bi] = pairs[p], [aj, bj] = pairs[q];
-      if (bi < bj) continue;
-      const ea1 = a.events[ai], ea2 = a.events[aj];
-      const eb1 = b.events[bi], eb2 = b.events[bj];
-      const exempt = ea1.parallelGroupId !== void 0 && ea1.parallelGroupId === ea2.parallelGroupId && eb1.parallelGroupId === ea1.parallelGroupId && eb2.parallelGroupId === ea1.parallelGroupId;
-      if (!exempt) {
-        reordered.add(ai);
-        reordered.add(aj);
+  const anyParallel = pairs.some(([ai, bi]) => a.events[ai].parallelGroupId !== void 0 || b.events[bi].parallelGroupId !== void 0);
+  if (!anyParallel) {
+    const prefixMax = [];
+    let run = -Infinity;
+    for (const [, bi] of pairs) {
+      prefixMax.push(run);
+      run = Math.max(run, bi);
+    }
+    run = Infinity;
+    const suffixMin = new Array(pairs.length);
+    for (let i = pairs.length - 1; i >= 0; i--) {
+      suffixMin[i] = run;
+      run = Math.min(run, pairs[i][1]);
+    }
+    pairs.forEach(([ai, bi], i) => {
+      if (prefixMax[i] > bi || suffixMin[i] < bi) reordered.add(ai);
+    });
+  } else {
+    for (let p = 0; p < pairs.length; p++) {
+      for (let q = p + 1; q < pairs.length; q++) {
+        const [ai, bi] = pairs[p], [aj, bj] = pairs[q];
+        if (bi < bj) continue;
+        const ea1 = a.events[ai], ea2 = a.events[aj];
+        const eb1 = b.events[bi], eb2 = b.events[bj];
+        const exempt = ea1.parallelGroupId !== void 0 && ea1.parallelGroupId === ea2.parallelGroupId && eb1.parallelGroupId === ea1.parallelGroupId && eb2.parallelGroupId === ea1.parallelGroupId;
+        if (!exempt) {
+          reordered.add(ai);
+          reordered.add(aj);
+        }
       }
     }
   }
@@ -170,10 +261,17 @@ function diffTraces(a, b, opts = {}) {
       entries.push({ status: "added", severity: isWrite(e) ? "fatal" : "warn", label: label(e), bIndex: j, downstream: false });
     }
   });
+  const sortedB = pairs.map(([, bj]) => bj).sort((x, y) => x - y);
   const sortKey = (e) => {
     if (e.aIndex !== void 0) return e.aIndex;
-    const before = pairs.filter(([, bj]) => bj < (e.bIndex ?? 0)).length;
-    return before - 0.5 + (e.bIndex ?? 0) / 1e4;
+    const target = e.bIndex ?? 0;
+    let lo = 0, hi = sortedB.length;
+    while (lo < hi) {
+      const mid = lo + hi >> 1;
+      if (sortedB[mid] < target) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo - 0.5 + target / 1e4;
   };
   entries.sort((x, y) => sortKey(x) - sortKey(y));
   const firstFork = entries.findIndex((e) => e.status !== "same");
@@ -199,15 +297,18 @@ function diffTraces(a, b, opts = {}) {
     tokenDeltaPct: ta > 0 ? Math.round((tb - ta) / ta * 1e3) / 10 : null
   };
 }
+function mdSafe(s) {
+  return s.replace(/[\r\n]+/g, " ").replace(/`/g, "'").replace(/\|/g, "\\|").replace(/\[/g, "\\[").replace(/\]/g, "\\]").slice(0, 300);
+}
 function diffMarkdown(diff, aName = "baseline", bName = "candidate") {
   const lines = [];
-  lines.push(`## Trajectory diff: ${aName} \u2192 ${bName}`);
+  lines.push(`## Trajectory diff: ${mdSafe(aName)} \u2192 ${mdSafe(bName)}`);
   lines.push("");
   if (diff.firstFork === null) {
     lines.push(`\u2705 **Identical trajectory** (${diff.summary.same} steps). No fork point.`);
   } else {
     const fork = diff.entries[diff.firstFork];
-    lines.push(`\u{1F500} **First fork at step ${diff.firstFork}**: \`${fork.label}\` \u2014 ${fork.status}` + (fork.differingPaths?.length ? ` (differs at ${fork.differingPaths.map((p) => `\`${p}\``).join(", ")})` : "") + ` [${fork.severity.toUpperCase()}]`);
+    lines.push(`\u{1F500} **First fork at step ${diff.firstFork}**: \`${mdSafe(fork.label)}\` \u2014 ${fork.status}` + (fork.differingPaths?.length ? ` (differs at ${fork.differingPaths.map((p) => `\`${mdSafe(p)}\``).join(", ")})` : "") + ` [${fork.severity.toUpperCase()}]`);
     lines.push("");
     lines.push(`Verdict: **${diff.verdict}** \xB7 same ${diff.summary.same} \xB7 arg-drift ${diff.summary["arg-drift"]} \xB7 output-drift ${diff.summary["output-drift"]} \xB7 added ${diff.summary.added} \xB7 removed ${diff.summary.removed}` + (diff.summary["order-drift"] ? ` \xB7 order-drift ${diff.summary["order-drift"]}` : "") + (diff.tokenDeltaPct !== null ? ` \xB7 tokens ${diff.tokenDeltaPct >= 0 ? "+" : ""}${diff.tokenDeltaPct}%` : ""));
     lines.push("");
@@ -215,19 +316,19 @@ function diffMarkdown(diff, aName = "baseline", bName = "candidate") {
     lines.push("|---|------|--------|----------|------|");
     diff.entries.forEach((e, i) => {
       if (e.status === "same" && i !== diff.firstFork) return;
-      lines.push(`| ${i} | \`${e.label}\` | ${e.status} | ${e.severity} | ${i === diff.firstFork ? "**ROOT FORK**" : e.downstream ? "downstream" : ""} |`);
+      lines.push(`| ${i} | \`${mdSafe(e.label)}\` | ${e.status} | ${e.severity} | ${i === diff.firstFork ? "**ROOT FORK**" : e.downstream ? "downstream" : ""} |`);
     });
   }
   return lines.join("\n") + "\n";
 }
 function esc(s) {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 function diffHtml(diff, a, b) {
   const rows = diff.entries.map((e, i) => {
     const cls = e.status === "same" ? "same" : e.severity;
     const fork = i === diff.firstFork ? " \u2B05 FIRST FORK" : e.downstream ? " (downstream)" : "";
-    return `<tr class="${cls}"><td>${i}</td><td><code>${esc(e.label)}</code></td><td>${e.status}${fork}</td><td>${e.severity}</td><td>${esc((e.differingPaths ?? []).join(", "))}</td></tr>`;
+    return `<tr class="${cls}"><td>${i}</td><td><code>${esc(e.label)}</code></td><td>${esc(e.status)}${fork}</td><td>${esc(e.severity)}</td><td>${esc((e.differingPaths ?? []).join(", "))}</td></tr>`;
   }).join("\n");
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Trajectory diff \u2014 ${esc(diff.verdict)}</title>
@@ -243,24 +344,69 @@ ${rows}</table></body></html>
 }
 
 // src/store.ts
-import { readFileSync, writeFileSync, appendFileSync } from "node:fs";
+import { readFileSync, writeFileSync, appendFileSync, statSync } from "node:fs";
 function serializeTrace(trace) {
   return [JSON.stringify(trace.header), ...trace.events.map((e) => JSON.stringify(e))].join("\n") + "\n";
 }
-function parseTrace(text) {
-  const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+var KINDS = /* @__PURE__ */ new Set(["llm", "mcp", "http"]);
+var STATUSES = /* @__PURE__ */ new Set(["ok", "error", "aborted"]);
+function isPlainObject(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+function nonNegInt(v) {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+}
+function optString(v) {
+  return v === void 0 || typeof v === "string" && v.length <= 4096;
+}
+function parseTrace(text, opts = {}) {
+  const maxEvents = opts.maxEvents ?? 1e6;
+  const maxLineBytes = opts.maxLineBytes ?? 16 * 1024 * 1024;
+  const maxTotalBytes = opts.maxTotalBytes ?? 256 * 1024 * 1024;
+  if (Buffer.byteLength(text, "utf8") > maxTotalBytes) {
+    throw new Error(`trace exceeds ${maxTotalBytes} bytes (refusing to parse; raise maxTotalBytes if this is a legit long run)`);
+  }
+  const rawLines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
+  const lines = [];
+  rawLines.forEach((l, i) => {
+    if (l.trim().length > 0) lines.push({ text: l, lineNo: i + 1 });
+  });
   if (lines.length === 0) throw new Error("empty trace");
-  const header = JSON.parse(lines[0]);
-  if (header.type !== "header") throw new Error('invalid trace header (expected type "header")');
+  if (lines.length - 1 > maxEvents) {
+    throw new Error(`trace has ${lines.length - 1} events, over the ${maxEvents} ceiling (raise maxEvents if legit)`);
+  }
+  const parseLine = (l) => {
+    if (Buffer.byteLength(l.text, "utf8") > maxLineBytes) {
+      throw new Error(`line ${l.lineNo} exceeds ${maxLineBytes} bytes (refusing to parse)`);
+    }
+    try {
+      return JSON.parse(l.text);
+    } catch {
+      throw new Error(`invalid JSON at line ${l.lineNo}`);
+    }
+  };
+  const headerRaw = parseLine(lines[0]);
+  if (!isPlainObject(headerRaw) || headerRaw["type"] !== "header") {
+    throw new Error('invalid trace header (expected type "header")');
+  }
+  const header = headerRaw;
   if (header.schemaVersion !== 1 && header.schemaVersion !== 2) {
     throw new Error(
       `unsupported trace schemaVersion ${String(header.schemaVersion)} (this forkpoint reads 1-2; upgrade agent-forkpoint to read this cassette)`
     );
   }
-  const events = lines.slice(1).map((l, i) => {
-    const e = JSON.parse(l);
-    if (e.type !== "event" || typeof e.matchKey !== "string" || typeof e.seq !== "number" || typeof e.kind !== "string" || e.status !== "ok" && e.status !== "error" && e.status !== "aborted") {
-      throw new Error(`invalid event at line ${i + 2}`);
+  if (typeof header.traceId !== "string" || header.traceId.length === 0 || header.traceId.length > 4096 || typeof header.createdAt !== "string" || header.createdAt.length > 4096 || !optString(header.toolSchemasHash) || !optString(header.systemPromptHash) || !optString(header.gitSha) || !optString(header.dirtyTreeHash) || header.seqSemantics !== void 0 && header.seqSemantics !== "start" && header.seqSemantics !== "completion") {
+    throw new Error("invalid trace header fields (traceId/createdAt must be strings)");
+  }
+  const events = lines.slice(1).map((l) => {
+    const raw = parseLine(l);
+    const bad = () => {
+      throw new Error(`invalid event at line ${l.lineNo}`);
+    };
+    if (!isPlainObject(raw)) bad();
+    const e = raw;
+    if (e.type !== "event" || typeof e.matchKey !== "string" || e.matchKey.length > 4096 || !nonNegInt(e.seq) || e.startSeq !== void 0 && !nonNegInt(e.startSeq) || e.endSeq !== void 0 && !nonNegInt(e.endSeq) || typeof e.kind !== "string" || !KINDS.has(e.kind) || !STATUSES.has(e.status) || !nonNegInt(e.occurrence) || typeof e.durationMs !== "number" || !Number.isFinite(e.durationMs) || e.durationMs < 0 || !optString(e.tool) || !optString(e.model) || !optString(e.callId) || !optString(e.parentId) || !optString(e.parallelGroupId) || e.attempt !== void 0 && !nonNegInt(e.attempt) || !("request" in e) || !("response" in e)) {
+      bad();
     }
     return e;
   });
@@ -273,8 +419,13 @@ function migrateTrace(trace) {
     events: trace.events.map((e) => ({ ...e, endSeq: e.endSeq ?? e.seq }))
   };
 }
-function readTrace(path) {
-  return parseTrace(readFileSync(path, "utf8"));
+function readTrace(path, opts = {}) {
+  const maxTotalBytes = opts.maxTotalBytes ?? 256 * 1024 * 1024;
+  const size = statSync(path).size;
+  if (size > maxTotalBytes) {
+    throw new Error(`${path} is ${size} bytes, over the ${maxTotalBytes} ceiling (refusing to read)`);
+  }
+  return parseTrace(readFileSync(path, "utf8"), opts);
 }
 
 // src/matrix.ts
@@ -332,20 +483,55 @@ function fail(msg) {
   console.error(msg);
   process.exit(2);
 }
+var ALLOWED_FLAGS = {
+  diff: { bool: ["--md"], value: ["--html", "--fail-on"] },
+  inspect: { bool: [], value: [] },
+  verify: { bool: [], value: [] },
+  accept: { bool: [], value: [] },
+  migrate: { bool: [], value: [] },
+  matrix: { bool: ["--json"], value: ["--fail-on"] }
+};
+function sameFile(a, b) {
+  const ra = existsSync(a) ? realpathSync(a) : resolve(a);
+  const rb = existsSync(b) ? realpathSync(b) : resolve(b);
+  return ra === rb;
+}
 function main(argv) {
   const [cmd, ...rest] = argv;
+  const spec = cmd ? ALLOWED_FLAGS[cmd] : void 0;
   const positional = [];
-  for (let i = 0; i < rest.length; i++) {
-    const a = rest[i];
-    if (a === "--html" || a === "--fail-on") {
-      i++;
-      continue;
+  const flags = /* @__PURE__ */ new Map();
+  if (spec) {
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i];
+      if (a === "--") {
+        positional.push(...rest.slice(i + 1));
+        break;
+      }
+      if (spec.bool.includes(a)) {
+        if (flags.has(a)) fail(`duplicate flag ${a}`);
+        flags.set(a, true);
+      } else if (spec.value.includes(a)) {
+        if (flags.has(a)) fail(`duplicate flag ${a}`);
+        const v = rest[i + 1];
+        if (v === void 0 || v.startsWith("--")) fail(`flag ${a} needs a value`);
+        flags.set(a, v);
+        i++;
+      } else if (a.startsWith("--")) {
+        fail(`unknown flag ${a} for command "${cmd}" (typo? refusing to guess)`);
+      } else positional.push(a);
     }
-    if (!a.startsWith("--")) positional.push(a);
   }
   const flag = (name) => {
-    const i = rest.indexOf(name);
-    return i === -1 ? void 0 : rest[i + 1];
+    const v = flags.get(name);
+    return typeof v === "string" ? v : void 0;
+  };
+  const failOnChecked = (fallback) => {
+    const v = flag("--fail-on") ?? fallback;
+    if (v !== "fatal" && v !== "warn" && v !== "never") {
+      fail(`--fail-on must be fatal|warn|never, got "${v}"`);
+    }
+    return v;
   };
   if (!cmd || cmd === "--help" || cmd === "-h") {
     console.log(HELP);
@@ -355,13 +541,16 @@ function main(argv) {
     if (cmd === "diff") {
       const [aPath, bPath] = positional;
       if (!aPath || !bPath) fail("usage: forkpoint diff <baseline.jsonl> <candidate.jsonl>");
+      const failOn = failOnChecked("fatal");
       const a = readTrace(aPath), b = readTrace(bPath);
       const diff = diffTraces(a, b);
       const htmlOut = flag("--html");
+      if (htmlOut && (sameFile(htmlOut, aPath) || sameFile(htmlOut, bPath))) {
+        fail("--html output must not overwrite an input trace");
+      }
       if (htmlOut) writeFileSync2(htmlOut, diffHtml(diff, a, b));
-      if (rest.includes("--md") || !htmlOut) process.stdout.write(diffMarkdown(diff, aPath, bPath));
+      if (flags.has("--md") || !htmlOut) process.stdout.write(diffMarkdown(diff, aPath, bPath));
       if (htmlOut) console.error(`HTML report written to ${htmlOut}`);
-      const failOn = flag("--fail-on") ?? "fatal";
       const bad = failOn === "never" ? false : failOn === "warn" ? diff.verdict !== "identical" : diff.verdict === "fatal-drift";
       process.exit(bad ? 1 : 0);
     } else if (cmd === "inspect") {
@@ -385,6 +574,7 @@ function main(argv) {
     } else if (cmd === "accept") {
       const [candidate, baseline] = positional;
       if (!candidate || !baseline) fail("usage: forkpoint accept <candidate.jsonl> <baseline.jsonl>");
+      if (sameFile(candidate, baseline)) fail("accept: candidate and baseline are the same file");
       readTrace(candidate);
       copyFileSync(candidate, baseline);
       console.log(`baseline updated: ${baseline} \u2190 ${candidate} (review the diff before committing)`);
@@ -396,23 +586,26 @@ function main(argv) {
         console.log(`${path} is already schema v2`);
         return;
       }
-      writeFileSync2(out ?? path, serializeTrace(migrateTrace(trace)));
+      const target = out ?? path;
+      const tmp = `${target}.forkpoint-tmp`;
+      writeFileSync2(tmp, serializeTrace(migrateTrace(trace)));
+      renameSync(tmp, target);
       console.log(`migrated ${path} schema v1 -> v2${out ? ` (${out})` : ""}; seq semantics annotated as completion order`);
     } else if (cmd === "matrix") {
       const [basePath, ...specs] = positional;
       if (!basePath || specs.length === 0) {
         fail("usage: forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>...");
       }
+      const failOn = failOnChecked("never");
       const baseline = readTrace(basePath);
-      const candidates = specs.map((spec) => {
-        const eq = spec.indexOf("=");
-        if (eq <= 0) fail(`matrix candidate must be label=path, got "${spec}"`);
-        return { label: spec.slice(0, eq), trace: readTrace(spec.slice(eq + 1)) };
+      const candidates = specs.map((spec2) => {
+        const eq = spec2.indexOf("=");
+        if (eq <= 0) fail(`matrix candidate must be label=path, got "${spec2}"`);
+        return { label: spec2.slice(0, eq), trace: readTrace(spec2.slice(eq + 1)) };
       });
       const rows = matrixReport(baseline, candidates);
-      if (rest.includes("--json")) console.log(JSON.stringify(rows, null, 2));
+      if (flags.has("--json")) console.log(JSON.stringify(rows, null, 2));
       else process.stdout.write(matrixMarkdown(rows, basePath));
-      const failOn = flag("--fail-on") ?? "never";
       const bad = failOn === "warn" ? rows.some((r) => r.verdict !== "identical") : failOn === "fatal" ? rows.some((r) => r.verdict === "fatal-drift") : false;
       process.exit(bad ? 1 : 0);
     } else {

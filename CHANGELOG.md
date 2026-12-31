@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.4.0 — unreleased (Roadmap Phase 6 hardening)
+
+- Security fuzz pass (multi-AI review: DeepSeek generated 64 attack
+  cases, curated to the realistic ones): redaction now covers
+  secret-named keys' whole subtrees (any type), header `{name,value}`
+  structures, and value patterns for Bearer/Basic (case-insensitive),
+  GitHub fine-grained PATs, GitLab, Google, Slack, npm, PyPI, JWTs,
+  PEM private keys and URL userinfo passwords. `scanSecrets` decodes
+  JSON `\uXXXX` escapes so encoded secrets cannot hide from `verify`.
+- Cassette-as-attack-surface: `parseTrace` enforces resource ceilings
+  (`ParseTraceOptions`: 1M events / 16 MiB line / 256 MiB total by
+  default) and strict field validation; canonical/redact reject
+  circular and >256-deep values; `__proto__` is data, not pollution;
+  Markdown/HTML reports escape cassette-controlled text; LCS alignment
+  caps out to a greedy fallback instead of OOMing on rewritten traces.
+- CLI strictness: unknown flags and bad `--fail-on` values exit 2
+  (a typo can no longer silently weaken a CI gate); `--html` refuses
+  to overwrite inputs; `accept` refuses same-file; `migrate` is atomic.
+- Performance: order-drift detection O(n^2) -> O(n), sort keys via
+  binary search, canonical fast path. 10k-event identical diff
+  ~580ms -> ~80ms locally (`npm run bench`); roadmap gate <1s enforced
+  by a perf test.
+- API freeze documented in docs/API.md (stable surface, semver and
+  deprecation policy, cassette schema guarantee); threat model in
+  docs/SECURITY.md. 85 tests.
+
 ## 0.3.0 — unreleased (Roadmap Phase 2: concurrency + streaming)
 
 - Streaming fidelity (Phase 2.2): `wrapFetch` pull-through streaming —

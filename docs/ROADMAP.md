@@ -178,14 +178,17 @@ Goal: let others extend capture without forking core.
 
 ---
 
-## Phase 6 — v1.0 hardening ⬜
+## Phase 6 — v1.0 hardening 🚧
 
-- [ ] API freeze: public surface documented, semver commitment, deprecation
-      policy; cassette schema stability guarantee.
-- [ ] Security review pass: redaction coverage fuzzing, cassette-as-attack
-      -surface (malicious JSONL), Action permission audit.
-- [ ] Performance: 10k-event cassette diff < 1s; streaming cassette writer
-      for long runs; memory ceiling documented.
+- [x] API freeze: docs/API.md (stable surface, semver commitment,
+      deprecation policy, cassette schema stability guarantee).
+- [x] Security review pass: redaction fuzz corpus + seeded round-trip
+      fuzz, malicious-JSONL ceilings/validation, Markdown/HTML
+      injection, CLI flag strictness, Action permission audit
+      (docs/SECURITY.md, test/hardening.test.ts).
+- [x] Performance: 10k-event diff ~80ms locally (gate <1s, perf test +
+      `npm run bench`); parse ceilings document the memory bound;
+      TraceWriter is append-only streaming.
 - [ ] Docs site or single-page docs: quickstart, CI recipes, migration,
       FAQ ("why not promptfoo/langfuse"), honest comparison table.
 - [ ] Real-user evidence: ≥3 external repos using the Action, issues

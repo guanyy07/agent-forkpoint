@@ -199,8 +199,10 @@ local mock endpoints / in-memory transport, no real keys:
 
 ## Status
 
-`0.3.0` in development (Phase 2 of [docs/ROADMAP.md](docs/ROADMAP.md):
-concurrency determinism + streaming fidelity). Source is public at
+`0.4.0` in development (Phase 6 hardening of
+[docs/ROADMAP.md](docs/ROADMAP.md): security fuzz, API freeze in
+[docs/API.md](docs/API.md), threat model in
+[docs/SECURITY.md](docs/SECURITY.md), 10k-event diff well under 1s). Source is public at
 [github.com/guanyy07/agent-forkpoint](https://github.com/guanyy07/agent-forkpoint);
 npm publish pending owner account. Package name `agent-flight-recorder`
 was already taken on npm, hence **agent-forkpoint** (the fork point is

@@ -3,6 +3,7 @@ export type { McpClientLike } from "./recorder.js";
 export { diffTraces, diffMarkdown, diffHtml } from "./diff.js";
 export type { TraceDiff, DiffEntry, DiffStatus, Severity } from "./diff.js";
 export { readTrace, writeTrace, parseTrace, serializeTrace, migrateTrace, TraceWriter } from "./store.js";
+export type { ParseTraceOptions } from "./store.js";
 export { matrixReport, matrixMarkdown } from "./matrix.js";
 export type { MatrixCandidate, MatrixRow } from "./matrix.js";
 export { captureGitFingerprint } from "./git.js";
