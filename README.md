@@ -1,5 +1,10 @@
 # agent-forkpoint — Agent Flight Recorder
 
+<p align="center"><img src="docs/assets/hero.png" alt="agent-forkpoint" width="100%"></p>
+
+<p align="center"><a href="https://guanyy07.github.io/agent-forkpoint/"><b>Website</b></a> · <a href="docs/assets/demo.gif">Demo GIF</a> · <a href="https://www.npmjs.com/package/agent-forkpoint">npm</a></p>
+
+<p align="center"><img src="docs/assets/demo.gif" alt="agent-forkpoint demo" width="100%"></p>
 > **Pin the tools. Catch the exact turn your agent changed its mind.**
 
 Record every LLM + MCP call, replay with frozen tools, and gate CI on
@@ -59,7 +64,7 @@ trace; cassette libraries replay it. Forkpoint answers the CI question:
 ## Install
 
 ```bash
-npm install agent-forkpoint   # not yet published — see Status
+npm install agent-forkpoint
 ```
 
 ## Quickstart
@@ -173,7 +178,7 @@ capabilities, and note where they are simply stronger.
 | First divergence | **First-class**: `forkpoint fork` — step, attribution (request / tool-call / output drift), shared prefix, cascade count | Diff when replay diverges; MAST failure classification + culprit span in dashboard | Names the first message that diverged on a cassette miss | Field-level drift diffs, `firstDiffPath` in JUnit properties |
 | Write safety | Write-tool drift/miss = FATAL, never falls through to a live write | Mocked tools in the gate | Miss never falls back to the real API | Scrub-before-disk secrets/PII; SARIF security guards |
 | Extras | Self-contained HTML report, parallel fan-out identity, streaming chunk fidelity | **Dashboard, diagnosis, one-click pytest generation** | SSE frame-faithful replay; smallest possible footprint | **24 scorers incl. LLM judge, SARIF, playground, evalite migration** |
-| Gaps (ours) | **Not on npm yet**, Node/TS only, no dashboard, no scorers/judge, no fault injection, no proxy mode | Early alpha; streaming recorded as placeholder; Python only | LLM HTTP only (no MCP semantics); cannot intercept hardcoded URLs | Broader surface = more to adopt; eval-suite framing, not a single-question gate |
+| Gaps (ours) | Node/TS only, no dashboard, no scorers/judge, no fault injection, no proxy mode | Early alpha; streaming recorded as placeholder; Python only | LLM HTTP only (no MCP semantics); cannot intercept hardcoded URLs | Broader surface = more to adopt; eval-suite framing, not a single-question gate |
 
 **Choose AgentReplay instead if** you want production-failure capture
 with a dashboard, failure classification and generated regression tests,

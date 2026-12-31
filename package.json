@@ -60,5 +60,6 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/guanyy07/agent-forkpoint.git"
-  }
+  },
+  "homepage": "https://guanyy07.github.io/agent-forkpoint/"
 }
