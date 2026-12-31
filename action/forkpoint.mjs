@@ -146,16 +146,17 @@ function lcsPairs(a0, b0) {
     greedy.push(...tail);
     return greedy;
   }
+  const aKeys = a.map(alignKey), bKeys = b.map(alignKey);
   const dp = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
   for (let i2 = n - 1; i2 >= 0; i2--) {
     for (let j2 = m - 1; j2 >= 0; j2--) {
-      dp[i2][j2] = alignKey(a[i2]) === alignKey(b[j2]) ? dp[i2 + 1][j2 + 1] + 1 : Math.max(dp[i2 + 1][j2], dp[i2][j2 + 1]);
+      dp[i2][j2] = aKeys[i2] === bKeys[j2] ? dp[i2 + 1][j2 + 1] + 1 : Math.max(dp[i2 + 1][j2], dp[i2][j2 + 1]);
     }
   }
   const pairs = [...head];
   let i = 0, j = 0;
   while (i < n && j < m) {
-    if (alignKey(a[i]) === alignKey(b[j])) {
+    if (aKeys[i] === bKeys[j]) {
       pairs.push([lo + i, lo + j]);
       i++;
       j++;
@@ -166,7 +167,8 @@ function lcsPairs(a0, b0) {
   return pairs;
 }
 function diffTraces(a, b, opts = {}) {
-  const isWrite = (e) => e.kind === "mcp" && e.tool !== void 0 && ((opts.writeTools ?? []).includes(e.tool) || WRITE_HINT.test(e.tool));
+  const writeSet = new Set(opts.writeTools ?? []);
+  const isWrite = (e) => e.kind === "mcp" && e.tool !== void 0 && (writeSet.has(e.tool) || WRITE_HINT.test(e.tool));
   const pairs = [];
   const pairedA = /* @__PURE__ */ new Set();
   const pairedB = /* @__PURE__ */ new Set();
@@ -236,19 +238,17 @@ function diffTraces(a, b, opts = {}) {
   for (const [x, y] of pairs) {
     const ea = a.events[x], eb = b.events[y];
     const reqSame = canonical(ea.request) === canonical(eb.request);
-    const resSame = ea.status === eb.status && canonical(semanticResponse(ea.response)) === canonical(semanticResponse(eb.response));
+    const semA = semanticResponse(ea.response), semB = semanticResponse(eb.response);
+    const resSame = ea.status === eb.status && canonical(semA) === canonical(semB);
     const status = !reqSame ? "arg-drift" : !resSame ? "output-drift" : reordered.has(x) ? "order-drift" : "same";
     entries.push({
       status,
-      severity: status === "same" ? "info" : status === "order-drift" ? "warn" : isWrite(ea) ? "fatal" : "warn",
+      severity: status === "same" ? "info" : status === "order-drift" ? "warn" : isWrite(ea) || isWrite(eb) ? "fatal" : "warn",
       label: label(ea),
       aIndex: x,
       bIndex: y,
       downstream: false,
-      ...status === "arg-drift" || status === "output-drift" ? { differingPaths: ea.status !== eb.status && reqSame ? ["status"] : differingPaths(
-        reqSame ? semanticResponse(ea.response) : ea.request,
-        reqSame ? semanticResponse(eb.response) : eb.request
-      ) } : {}
+      ...status === "arg-drift" || status === "output-drift" ? { differingPaths: ea.status !== eb.status && reqSame ? ["status"] : differingPaths(reqSame ? semA : ea.request, reqSame ? semB : eb.request) } : {}
     });
   }
   a.events.forEach((e, i) => {
@@ -271,7 +271,7 @@ function diffTraces(a, b, opts = {}) {
       if (sortedB[mid] < target) lo = mid + 1;
       else hi = mid;
     }
-    return lo - 0.5 + target / 1e4;
+    return lo - 0.5 + Math.min(target, 4999) / 1e4;
   };
   entries.sort((x, y) => sortKey(x) - sortKey(y));
   const firstFork = entries.findIndex((e) => e.status !== "same");
@@ -405,7 +405,7 @@ function parseTrace(text, opts = {}) {
     };
     if (!isPlainObject(raw)) bad();
     const e = raw;
-    if (e.type !== "event" || typeof e.matchKey !== "string" || e.matchKey.length > 4096 || !nonNegInt(e.seq) || e.startSeq !== void 0 && !nonNegInt(e.startSeq) || e.endSeq !== void 0 && !nonNegInt(e.endSeq) || typeof e.kind !== "string" || !KINDS.has(e.kind) || !STATUSES.has(e.status) || !nonNegInt(e.occurrence) || typeof e.durationMs !== "number" || !Number.isFinite(e.durationMs) || e.durationMs < 0 || !optString(e.tool) || !optString(e.model) || !optString(e.callId) || !optString(e.parentId) || !optString(e.parallelGroupId) || e.attempt !== void 0 && !nonNegInt(e.attempt) || !("request" in e) || !("response" in e)) {
+    if (e.type !== "event" || typeof e.matchKey !== "string" || e.matchKey.length > 4096 || !nonNegInt(e.seq) || e.startSeq !== void 0 && !nonNegInt(e.startSeq) || e.endSeq !== void 0 && !nonNegInt(e.endSeq) || typeof e.kind !== "string" || !KINDS.has(e.kind) || !STATUSES.has(e.status) || !nonNegInt(e.occurrence) || typeof e.durationMs !== "number" || !Number.isFinite(e.durationMs) || e.durationMs < 0 || !optString(e.tool) || !optString(e.model) || !optString(e.callId) || !optString(e.parentId) || !optString(e.parallelGroupId) || e.attempt !== void 0 && !nonNegInt(e.attempt) || e.usage !== void 0 && (!isPlainObject(e.usage) || e.usage.inputTokens !== void 0 && !nonNegInt(e.usage.inputTokens) || e.usage.outputTokens !== void 0 && !nonNegInt(e.usage.outputTokens)) || !("request" in e) || !("response" in e)) {
       bad();
     }
     return e;
@@ -450,7 +450,7 @@ function matrixReport(baseline, candidates) {
 function matrixMarkdown(rows, baselineLabel = "baseline") {
   const icon = (v) => v === "identical" ? "\u2705" : v === "fatal-drift" ? "\u{1F6D1}" : "\u26A0\uFE0F";
   const lines = [
-    `## Trajectory matrix vs \`${baselineLabel}\``,
+    `## Trajectory matrix vs \`${mdSafe(baselineLabel)}\``,
     "",
     "| variant | verdict | first fork | drift steps | tokens | \u0394 tokens |",
     "|---|---|---|---|---|---|"
@@ -458,7 +458,7 @@ function matrixMarkdown(rows, baselineLabel = "baseline") {
   for (const r of rows) {
     const driftSteps = r.summary["arg-drift"] + r.summary["output-drift"] + r.summary.added + r.summary.removed + r.summary["order-drift"];
     lines.push(
-      `| ${r.label} | ${icon(r.verdict)} ${r.verdict} | ${r.firstFork === null ? "\u2014" : `#${r.firstFork} ${r.firstForkLabel ?? ""}`} | ${driftSteps} | ${r.tokens} | ${r.tokenDeltaPct === null ? "\u2014" : `${r.tokenDeltaPct >= 0 ? "+" : ""}${r.tokenDeltaPct.toFixed(1)}%`} |`
+      `| ${mdSafe(r.label)} | ${icon(r.verdict)} ${r.verdict} | ${r.firstFork === null ? "\u2014" : `#${r.firstFork} ${mdSafe(r.firstForkLabel ?? "")}`} | ${driftSteps} | ${r.tokens} | ${r.tokenDeltaPct === null ? "\u2014" : `${r.tokenDeltaPct >= 0 ? "+" : ""}${r.tokenDeltaPct.toFixed(1)}%`} |`
     );
   }
   lines.push("", "_Warn-only by default: matrix reds are sampling signals, not a gate._", "");

@@ -1,4 +1,4 @@
-import { diffTraces, type TraceDiff } from "./diff.js";
+import { diffTraces, mdSafe, type TraceDiff } from "./diff.js";
 import type { Trace } from "./types.js";
 
 export interface MatrixCandidate {
@@ -45,7 +45,7 @@ export function matrixMarkdown(rows: MatrixRow[], baselineLabel = "baseline"): s
   const icon = (v: MatrixRow["verdict"]) =>
     v === "identical" ? "✅" : v === "fatal-drift" ? "🛑" : "⚠️";
   const lines = [
-    `## Trajectory matrix vs \`${baselineLabel}\``,
+    `## Trajectory matrix vs \`${mdSafe(baselineLabel)}\``,
     "",
     "| variant | verdict | first fork | drift steps | tokens | Δ tokens |",
     "|---|---|---|---|---|---|",
@@ -54,8 +54,8 @@ export function matrixMarkdown(rows: MatrixRow[], baselineLabel = "baseline"): s
     const driftSteps = r.summary["arg-drift"] + r.summary["output-drift"] +
       r.summary.added + r.summary.removed + r.summary["order-drift"];
     lines.push(
-      `| ${r.label} | ${icon(r.verdict)} ${r.verdict} | ` +
-      `${r.firstFork === null ? "—" : `#${r.firstFork} ${r.firstForkLabel ?? ""}`} | ` +
+      `| ${mdSafe(r.label)} | ${icon(r.verdict)} ${r.verdict} | ` +
+      `${r.firstFork === null ? "—" : `#${r.firstFork} ${mdSafe(r.firstForkLabel ?? "")}`} | ` +
       `${driftSteps} | ${r.tokens} | ` +
       `${r.tokenDeltaPct === null ? "—" : `${r.tokenDeltaPct >= 0 ? "+" : ""}${r.tokenDeltaPct.toFixed(1)}%`} |`);
   }

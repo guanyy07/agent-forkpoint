@@ -1,7 +1,7 @@
 export { FlightRecorder, ReplayMissError, wrapFetch, wrapMcpClient } from "./recorder.js";
 export type { McpClientLike } from "./recorder.js";
 export { diffTraces, diffMarkdown, diffHtml } from "./diff.js";
-export type { TraceDiff, DiffEntry, DiffStatus, Severity } from "./diff.js";
+export type { TraceDiff, DiffEntry, DiffStatus, Severity, DiffOptions } from "./diff.js";
 export { readTrace, writeTrace, parseTrace, serializeTrace, migrateTrace, TraceWriter } from "./store.js";
 export type { ParseTraceOptions } from "./store.js";
 export { matrixReport, matrixMarkdown } from "./matrix.js";
@@ -9,4 +9,5 @@ export type { MatrixCandidate, MatrixRow } from "./matrix.js";
 export { captureGitFingerprint } from "./git.js";
 export type { GitFingerprint } from "./git.js";
 export { canonical, fingerprint, redactValue, stripNoise, prepare, aggregateSSE, scanSecrets } from "./normalize.js";
+export type { SseAggregate } from "./normalize.js";
 export type { Trace, TraceEvent, TraceHeader, RecorderOptions, CallOptions, Mode, EventKind, EventStatus } from "./types.js";

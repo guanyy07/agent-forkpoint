@@ -84,6 +84,9 @@ export function parseTrace(text: string, opts: ParseTraceOptions = {}): Trace {
         !optString(e.tool) || !optString(e.model) || !optString(e.callId) ||
         !optString(e.parentId) || !optString(e.parallelGroupId) ||
         (e.attempt !== undefined && !nonNegInt(e.attempt)) ||
+        (e.usage !== undefined && (!isPlainObject(e.usage) ||
+          (e.usage.inputTokens !== undefined && !nonNegInt(e.usage.inputTokens)) ||
+          (e.usage.outputTokens !== undefined && !nonNegInt(e.usage.outputTokens)))) ||
         !("request" in e) || !("response" in e)) {
       bad();
     }

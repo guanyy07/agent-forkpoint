@@ -217,3 +217,18 @@ test("perf: 10k-event identical diff under 1s; 20k rewrite does not OOM", () => 
   assert.equal(rewritten.summary.added, 20_000);
   assert.equal(rewritten.summary.removed, 20_000);
 });
+
+test("diff: candidate swapping in a write tool is fatal (gate bypass)", () => {
+  const a = trace([ev({ tool: "read_file", callId: "c1", request: { path: "/x" } })]);
+  const b = trace([ev({ tool: "delete_file", callId: "c1", request: { path: "/x" } })]);
+  const d = diffTraces(a, b);
+  assert.equal(d.verdict, "fatal-drift");
+});
+
+test("parseTrace: poisoned usage rejected", () => {
+  const header = JSON.stringify(trace([]).header);
+  for (const usage of [{ inputTokens: -5 }, { inputTokens: "lots" }, { outputTokens: 1.5 }]) {
+    const text = header + "\n" + JSON.stringify({ ...ev(), usage });
+    assert.throws(() => parseTrace(text), Error);
+  }
+});

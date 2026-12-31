@@ -89,10 +89,11 @@ function lcsPairs(a0: TraceEvent[], b0: TraceEvent[]): Array<[number, number]> {
     greedy.push(...tail);
     return greedy;
   }
+  const aKeys = a.map(alignKey), bKeys = b.map(alignKey);
   const dp: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
   for (let i = n - 1; i >= 0; i--) {
     for (let j = m - 1; j >= 0; j--) {
-      dp[i]![j] = alignKey(a[i]!) === alignKey(b[j]!)
+      dp[i]![j] = aKeys[i] === bKeys[j]
         ? dp[i + 1]![j + 1]! + 1
         : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
     }
@@ -100,7 +101,7 @@ function lcsPairs(a0: TraceEvent[], b0: TraceEvent[]): Array<[number, number]> {
   const pairs: Array<[number, number]> = [...head];
   let i = 0, j = 0;
   while (i < n && j < m) {
-    if (alignKey(a[i]!) === alignKey(b[j]!)) { pairs.push([lo + i, lo + j]); i++; j++; }
+    if (aKeys[i] === bKeys[j]) { pairs.push([lo + i, lo + j]); i++; j++; }
     else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) i++;
     else j++;
   }
@@ -108,10 +109,13 @@ function lcsPairs(a0: TraceEvent[], b0: TraceEvent[]): Array<[number, number]> {
   return pairs;
 }
 
-export function diffTraces(a: Trace, b: Trace, opts: { writeTools?: string[] } = {}): TraceDiff {
+export interface DiffOptions { writeTools?: string[] }
+
+export function diffTraces(a: Trace, b: Trace, opts: DiffOptions = {}): TraceDiff {
+  const writeSet = new Set(opts.writeTools ?? []);
   const isWrite = (e: TraceEvent) =>
     e.kind === "mcp" && e.tool !== undefined &&
-    ((opts.writeTools ?? []).includes(e.tool) || WRITE_HINT.test(e.tool));
+    (writeSet.has(e.tool) || WRITE_HINT.test(e.tool));
 
   // 1) Identity alignment first: (parentId, callId, attempt) pairs survive
   //    initiation/completion reordering that label-LCS would misalign.
@@ -192,20 +196,19 @@ export function diffTraces(a: Trace, b: Trace, opts: { writeTools?: string[] } =
     // Semantic response compare: stream chunk boundaries/timing/raw bytes
     // and replay headers are transport noise, not trajectory drift.
     // Event status (ok vs aborted vs error) IS drift.
-    const resSame = ea.status === eb.status &&
-      canonical(semanticResponse(ea.response)) === canonical(semanticResponse(eb.response));
+    const semA = semanticResponse(ea.response), semB = semanticResponse(eb.response);
+    const resSame = ea.status === eb.status && canonical(semA) === canonical(semB);
     const status: DiffStatus = !reqSame ? "arg-drift"
       : !resSame ? "output-drift"
       : reordered.has(x) ? "order-drift" : "same";
     entries.push({
       status,
-      severity: status === "same" ? "info" : status === "order-drift" ? "warn" : isWrite(ea) ? "fatal" : "warn",
+      severity: status === "same" ? "info" : status === "order-drift" ? "warn" : (isWrite(ea) || isWrite(eb)) ? "fatal" : "warn",
       label: label(ea), aIndex: x, bIndex: y, downstream: false,
       ...(status === "arg-drift" || status === "output-drift"
         ? { differingPaths: ea.status !== eb.status && reqSame
             ? ["status"]
-            : differingPaths(reqSame ? semanticResponse(ea.response) : ea.request,
-                reqSame ? semanticResponse(eb.response) : eb.request) }
+            : differingPaths(reqSame ? semA : ea.request, reqSame ? semB : eb.request) }
         : {}),
     });
   }
@@ -227,7 +230,7 @@ export function diffTraces(a: Trace, b: Trace, opts: { writeTools?: string[] } =
     const target = e.bIndex ?? 0;
     let lo = 0, hi = sortedB.length;
     while (lo < hi) { const mid = (lo + hi) >> 1; if (sortedB[mid]! < target) lo = mid + 1; else hi = mid; }
-    return lo - 0.5 + target / 10000;
+    return lo - 0.5 + Math.min(target, 4999) / 10000;
   };
   entries.sort((x, y) => sortKey(x) - sortKey(y));
 
@@ -252,7 +255,7 @@ export function diffTraces(a: Trace, b: Trace, opts: { writeTools?: string[] } =
 }
 
 /** Neutralize cassette-controlled text for Markdown (PR comments). */
-function mdSafe(s: string): string {
+export function mdSafe(s: string): string {
   return s.replace(/[\r\n]+/g, " ").replace(/`/g, "'").replace(/\|/g, "\\|")
     .replace(/\[/g, "\\[").replace(/\]/g, "\\]").slice(0, 300);
 }
