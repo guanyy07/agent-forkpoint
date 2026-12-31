@@ -1,4 +1,5 @@
-import { canonical, differingPaths } from "./normalize.js";
+import { canonical, differingPaths, redactValue } from "./normalize.js";
+import { inspectTrace, type TraceInspection } from "./inspect.js";
 import type { Trace, TraceEvent } from "./types.js";
 
 export type DiffStatus = "same" | "arg-drift" | "output-drift" | "added" | "removed" | "order-drift";
@@ -297,22 +298,177 @@ function esc(s: string): string {
     .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
-/** Single self-contained HTML report — no server, no external assets. */
-export function diffHtml(diff: TraceDiff, a: Trace, b: Trace): string {
-  const rows = diff.entries.map((e, i) => {
-    const cls = e.status === "same" ? "same" : e.severity;
-    const fork = i === diff.firstFork ? " ⬅ FIRST FORK" : e.downstream ? " (downstream)" : "";
-    return `<tr class="${cls}"><td>${i}</td><td><code>${esc(e.label)}</code></td><td>${esc(e.status)}${fork}</td>` +
-      `<td>${esc(e.severity)}</td><td>${esc((e.differingPaths ?? []).join(", "))}</td></tr>`;
+export interface DiffReport {
+  verdict: TraceDiff["verdict"];
+  firstFork: number | null;
+  summary: TraceDiff["summary"];
+  tokenDeltaPct: number | null;
+  baseline: TraceInspection;
+  candidate: TraceInspection;
+  entries: DiffEntry[];
+}
+
+/**
+ * Machine-readable diff report (the JSON behind `forkpoint diff --json`
+ * and the HTML header): verdict + per-trace inspection + entries.
+ * JSON-serializable as-is; contains no request/response bodies.
+ */
+export function diffReport(diff: TraceDiff, a: Trace, b: Trace): DiffReport {
+  return {
+    verdict: diff.verdict, firstFork: diff.firstFork, summary: diff.summary,
+    tokenDeltaPct: diff.tokenDeltaPct,
+    baseline: inspectTrace(a), candidate: inspectTrace(b),
+    entries: diff.entries,
+  };
+}
+
+export interface DiffHtmlOptions {
+  title?: string;
+  baselineLabel?: string;
+  candidateLabel?: string;
+  /** Cap rendered rows (first-fork row always kept). Default 2000. */
+  maxRows?: number;
+  /** Default "auto" (prefers-color-scheme, toggleable in-page). */
+  theme?: "auto" | "light" | "dark";
+}
+
+function prettyTruncated(value: unknown, cap = 2000): string {
+  let text: string;
+  try { text = JSON.stringify(redactValue(value), null, 2) ?? "null"; }
+  catch { text = "(unserializable)"; }
+  return text.length > cap ? `${text.slice(0, cap)}\n… [truncated ${text.length - cap} chars]` : text;
+}
+
+/**
+ * Single self-contained HTML report — no server, no external assets,
+ * no CDN. Interactive (search / status+severity filters / hide-same /
+ * collapse-downstream-cascade / theme toggle / j-k keyboard row
+ * navigation) with a static inline script: every cassette-controlled
+ * string is HTML-escaped before interpolation, request/response
+ * details are re-redacted before display, and a CSP meta forbids
+ * loading anything external. Works from file:// and as a CI artifact.
+ */
+export function diffHtml(diff: TraceDiff, a: Trace, b: Trace, opts: DiffHtmlOptions = {}): string {
+  const maxRows = opts.maxRows ?? 2000;
+  const title = opts.title ?? "Trajectory diff";
+  const aLabel = opts.baselineLabel ?? a.header.traceId;
+  const bLabel = opts.candidateLabel ?? b.header.traceId;
+  const shown = diff.entries.map((e, i) => [e, i] as const).filter(([, i]) => i < maxRows || i === diff.firstFork);
+  const hiddenCount = diff.entries.length - shown.length;
+  const downstreamCount = diff.entries.filter((e) => e.downstream).length;
+  const report = diffReport(diff, a, b);
+  const stat = (k: string, v: string | number) =>
+    `<div class="stat"><span class="stat-v">${esc(String(v))}</span><span class="stat-k">${esc(k)}</span></div>`;
+  const rows = shown.map(([e, i]) => {
+    const isFork = i === diff.firstFork;
+    const ea = e.aIndex !== undefined ? a.events[e.aIndex] : undefined;
+    const eb = e.bIndex !== undefined ? b.events[e.bIndex] : undefined;
+    const detail = e.status === "same" ? "" :
+      `<details><summary>request / response (redacted)</summary><div class="cols">` +
+      `<div><h4>baseline</h4><pre>${esc(prettyTruncated(ea ? { request: ea.request, response: ea.response, status: ea.status } : null))}</pre></div>` +
+      `<div><h4>candidate</h4><pre>${esc(prettyTruncated(eb ? { request: eb.request, response: eb.response, status: eb.status } : null))}</pre></div>` +
+      `</div></details>`;
+    const search = `${e.label} ${e.status} ${e.severity} ${(e.differingPaths ?? []).join(" ")}`.toLowerCase();
+    return `<tr tabindex="0" id="row-${i}" class="${e.status === "same" ? "same" : e.severity}${isFork ? " fork" : ""}${e.downstream ? " downstream" : ""}"` +
+      ` data-status="${esc(e.status)}" data-severity="${esc(e.severity)}" data-search="${esc(search)}">` +
+      `<td>${i}</td><td><code>${esc(e.label)}</code>${isFork ? ' <span class="badge fork-badge">⬅ FIRST FORK</span>' : ""}` +
+      `${e.downstream ? ' <span class="badge">downstream</span>' : ""}${detail}</td>` +
+      `<td>${esc(e.status)}</td><td><span class="sev sev-${esc(e.severity)}">${esc(e.severity)}</span></td>` +
+      `<td>${esc((e.differingPaths ?? []).join(", "))}</td></tr>`;
   }).join("\n");
+  const forkEntry = diff.firstFork !== null ? diff.entries[diff.firstFork]! : null;
   return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Trajectory diff — ${esc(diff.verdict)}</title>
-<style>body{font-family:system-ui,sans-serif;margin:2rem;background:#0d1117;color:#e6edf3}
-table{border-collapse:collapse;width:100%}td,th{border:1px solid #30363d;padding:.4rem .6rem;text-align:left}
-tr.fatal{background:#3d1418}tr.warn{background:#33270a}tr.same{opacity:.55}code{color:#79c0ff}</style></head>
-<body><h1>Trajectory diff</h1>
-<p>Baseline <code>${esc(a.header.traceId)}</code> (${a.events.length} steps) → candidate <code>${esc(b.header.traceId)}</code> (${b.events.length} steps).
-Verdict: <strong>${esc(diff.verdict)}</strong>${diff.firstFork !== null ? `, first fork at step ${diff.firstFork}` : ""}.</p>
-<table><tr><th>#</th><th>step</th><th>status</th><th>severity</th><th>differing paths</th></tr>
-${rows}</table></body></html>\n`;
+<html lang="en"${opts.theme && opts.theme !== "auto" ? ` data-theme="${opts.theme}"` : ""}><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>${esc(title)} — ${esc(diff.verdict)}</title>
+<style>
+:root{--bg:#fff;--fg:#1a1d21;--muted:#5b6470;--card:#f4f6f8;--border:#d6dce2;--code:#0b5cad;--fatal-bg:#fdecec;--warn-bg:#fff4d6;--fork:#b3261e;--focus:#0b5cad}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0d1117;--fg:#e6edf3;--muted:#9aa7b4;--card:#161b22;--border:#30363d;--code:#79c0ff;--fatal-bg:#3d1418;--warn-bg:#33270a;--fork:#ff7b72;--focus:#79c0ff}}
+:root[data-theme="dark"]{--bg:#0d1117;--fg:#e6edf3;--muted:#9aa7b4;--card:#161b22;--border:#30363d;--code:#79c0ff;--fatal-bg:#3d1418;--warn-bg:#33270a;--fork:#ff7b72;--focus:#79c0ff}
+*{box-sizing:border-box}body{font-family:system-ui,-apple-system,sans-serif;margin:0 auto;max-width:1100px;padding:1.5rem 1rem 3rem;background:var(--bg);color:var(--fg);line-height:1.45}
+h1{font-size:1.4rem;margin:.2rem 0}.sub{color:var(--muted)}code{color:var(--code);word-break:break-all}
+.banner{border:1px solid var(--border);border-left:6px solid var(--muted);background:var(--card);border-radius:8px;padding:.8rem 1rem;margin:1rem 0}
+.banner.fatal-drift{border-left-color:var(--fork)}.banner.identical{border-left-color:#2da44e}.banner.drift{border-left-color:#d29922}
+.stats{display:flex;flex-wrap:wrap;gap:.6rem;margin:1rem 0}.stat{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:.5rem .8rem;display:flex;flex-direction:column;min-width:6.5rem}
+.stat-v{font-size:1.15rem;font-weight:650}.stat-k{color:var(--muted);font-size:.78rem;text-transform:uppercase;letter-spacing:.04em}
+.controls{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;margin:1rem 0;position:sticky;top:0;background:var(--bg);padding:.5rem 0;z-index:2}
+.controls input[type=search]{flex:1 1 12rem;padding:.45rem .6rem;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg)}
+.controls select,.controls button{padding:.45rem .6rem;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--fg);cursor:pointer}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+table{border-collapse:collapse;width:100%}td,th{border:1px solid var(--border);padding:.45rem .6rem;text-align:left;vertical-align:top}
+tr.fatal{background:var(--fatal-bg)}tr.warn{background:var(--warn-bg)}tr.same{opacity:.55}
+tr.fork{box-shadow:inset 4px 0 0 var(--fork);font-weight:600}
+.badge{font-size:.72rem;border:1px solid var(--border);border-radius:999px;padding:.05rem .45rem;color:var(--muted);white-space:nowrap}
+.fork-badge{color:var(--fork);border-color:var(--fork);font-weight:700}
+.sev-fatal{color:var(--fork);font-weight:700}.sev-warn{color:#b07d10;font-weight:600}
+details{margin-top:.4rem}summary{cursor:pointer;color:var(--muted);font-size:.85rem}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:.8rem}.cols h4{margin:.4rem 0 .2rem;font-size:.8rem;color:var(--muted)}
+pre{background:var(--card);border:1px solid var(--border);border-radius:6px;padding:.6rem;overflow:auto;font-size:.78rem;max-height:22rem;white-space:pre-wrap;word-break:break-word}
+[hidden]{display:none!important}.kbd{border:1px solid var(--border);border-bottom-width:2px;border-radius:4px;padding:0 .3rem;font-size:.8em}
+@media (max-width:640px){.cols{grid-template-columns:1fr}td,th{padding:.35rem .4rem;font-size:.9rem}.stat{min-width:5.2rem}}
+@media print{.controls{display:none}body{max-width:none}tr.same{opacity:1}}
+</style></head>
+<body>
+<h1>${esc(title)}</h1>
+<p class="sub">Baseline <code>${esc(aLabel)}</code> (${a.events.length} steps) → candidate <code>${esc(bLabel)}</code> (${b.events.length} steps) · generated by agent-forkpoint · self-contained, no external assets</p>
+<div class="banner ${esc(diff.verdict)}" role="status"><strong>Verdict: ${esc(diff.verdict)}</strong>${
+  forkEntry && diff.firstFork !== null
+    ? ` — first fork at step <a href="#row-${diff.firstFork}">${diff.firstFork}</a>: <code>${esc(forkEntry.label)}</code> ${esc(forkEntry.status)} [${esc(forkEntry.severity.toUpperCase())}]` +
+      (forkEntry.differingPaths?.length ? `, differs at ${esc(forkEntry.differingPaths.join(", "))}` : "") +
+      (downstreamCount ? `. ${downstreamCount} downstream step(s) after the fork are likely cascade — fix the fork first.` : "")
+    : " — trajectories are identical. No fork point."}</div>
+<div class="stats">
+${stat("steps", diff.entries.length)}${stat("same", diff.summary.same)}${stat("arg-drift", diff.summary["arg-drift"])}${stat("output-drift", diff.summary["output-drift"])}${stat("added", diff.summary.added)}${stat("removed", diff.summary.removed)}${stat("order-drift", diff.summary["order-drift"])}${stat("tokens Δ", diff.tokenDeltaPct === null ? "—" : `${diff.tokenDeltaPct >= 0 ? "+" : ""}${diff.tokenDeltaPct}%`)}${stat("candidate tokens", report.candidate.tokens.total)}${stat("candidate errors", report.candidate.byStatus.error + report.candidate.byStatus.aborted)}
+</div>
+<div class="controls" role="search">
+<input type="search" id="q" placeholder="Filter steps…  ( / to focus )" aria-label="Filter steps">
+<select id="f-status" aria-label="Filter by status"><option value="">all statuses</option>${(["same","arg-drift","output-drift","added","removed","order-drift"] as const).map((s) => `<option value="${s}">${s}</option>`).join("")}</select>
+<select id="f-sev" aria-label="Filter by severity"><option value="">all severities</option><option value="fatal">fatal</option><option value="warn">warn</option><option value="info">info</option></select>
+<label><input type="checkbox" id="hide-same"> hide same</label>
+${downstreamCount ? `<button type="button" id="toggle-cascade" aria-expanded="true">Collapse downstream cascade (${downstreamCount})</button>` : ""}
+<button type="button" id="theme" aria-label="Toggle color theme">◐ theme</button>
+<span class="sub" id="count" aria-live="polite"></span>
+</div>
+<p class="sub">Keyboard: <span class="kbd">/</span> search · <span class="kbd">j</span>/<span class="kbd">k</span> move between rows · <span class="kbd">Enter</span> expand row details</p>
+<table><thead><tr><th>#</th><th>step</th><th>status</th><th>severity</th><th>differing paths</th></tr></thead>
+<tbody>
+${rows}
+</tbody></table>
+${hiddenCount > 0 ? `<p class="sub">… ${hiddenCount} more row(s) not rendered (maxRows=${maxRows}); use --json / diffReport for the full entry list.</p>` : ""}
+<script>
+(function(){
+"use strict";
+var rows=[].slice.call(document.querySelectorAll("tbody tr"));
+var q=document.getElementById("q"),fs=document.getElementById("f-status"),fv=document.getElementById("f-sev"),
+hs=document.getElementById("hide-same"),count=document.getElementById("count"),cascade=true;
+function apply(){var needle=q.value.trim().toLowerCase(),n=0;
+rows.forEach(function(r){var show=(!needle||r.dataset.search.indexOf(needle)>=0)
+&&(!fs.value||r.dataset.status===fs.value)&&(!fv.value||r.dataset.severity===fv.value)
+&&!(hs.checked&&r.dataset.status==="same")
+&&!(!cascade&&r.classList.contains("downstream"));
+r.hidden=!show;if(show)n++;});
+count.textContent=n+" / "+rows.length+" rows";}
+[q,fs,fv,hs].forEach(function(el){el.addEventListener("input",apply);el.addEventListener("change",apply);});
+var tc=document.getElementById("toggle-cascade");
+if(tc)tc.addEventListener("click",function(){cascade=!cascade;tc.setAttribute("aria-expanded",String(cascade));
+tc.textContent=(cascade?"Collapse":"Expand")+" downstream cascade";apply();});
+document.getElementById("theme").addEventListener("click",function(){
+var cur=document.documentElement.getAttribute("data-theme");
+var dark=cur?cur==="dark":window.matchMedia("(prefers-color-scheme: dark)").matches;
+document.documentElement.setAttribute("data-theme",dark?"light":"dark");});
+document.addEventListener("keydown",function(ev){
+if(ev.key==="/"&&document.activeElement!==q){ev.preventDefault();q.focus();return;}
+if(ev.target===q||ev.target.tagName==="SELECT")return;
+var visible=rows.filter(function(r){return !r.hidden;});
+var idx=visible.indexOf(document.activeElement);
+if(ev.key==="j"||ev.key==="k"){ev.preventDefault();
+var next=visible[Math.max(0,Math.min(visible.length-1,idx+(ev.key==="j"?1:-1)))];
+if(next)next.focus();}
+if(ev.key==="Enter"&&idx>=0){var d=document.activeElement.querySelector("details");
+if(d){ev.preventDefault();d.open=!d.open;}}});
+apply();
+})();
+</script>
+</body></html>\n`;
 }

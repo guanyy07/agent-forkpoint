@@ -80,6 +80,21 @@ export interface CallOptions {
   parallelGroupId?: string;
 }
 
+/**
+ * Experimental plugin hook (not yet stable API — see docs/API.md).
+ * `onEvent` observes each event after redaction, as it lands in the
+ * trace (live and replayed alike): metrics, live dashboards, audit
+ * sinks. It receives a copy — mutating it cannot alter the cassette —
+ * and it cannot veto or transform calls: policy belongs in your agent,
+ * fail-closed replay semantics are not plugin-overridable. Observer
+ * errors are swallowed (warned once) so a broken metrics hook can
+ * never break the agent or mask a completed side effect as a failure.
+ */
+export interface RecorderInterceptor {
+  name?: string;
+  onEvent?(event: Readonly<TraceEvent>): void;
+}
+
 export interface RecorderOptions {
   mode: Mode;
   /** Baseline trace to replay from (required for replay modes). */
@@ -107,4 +122,6 @@ export interface RecorderOptions {
    * client behavior.
    */
   replayStreamTiming?: boolean;
+  /** Experimental observers; see RecorderInterceptor. */
+  interceptors?: RecorderInterceptor[];
 }

@@ -39,14 +39,30 @@ listed here is internal and may change in any release.
   `verdict`, `summary`, `tokenDeltaPct`). `DiffStatus` / `Severity`
   string unions may gain members in minor releases; existing members
   never change meaning. `verdict` values are frozen.
-- `diffMarkdown`, `diffHtml` — output *content* may improve in minor
-  releases; both always escape cassette-controlled text.
-- `matrixReport`, `matrixMarkdown` — warn-only by default is a frozen
-  product decision, not an implementation detail.
+- `diffMarkdown`, `diffHtml(diff, a, b, opts?)` — output *content* may
+  improve in minor releases; both always escape cassette-controlled
+  text, `diffHtml` is always a single self-contained file (no external
+  assets, CSP `default-src 'none'`) and re-redacts displayed details.
+  `DiffHtmlOptions`: `title`, `baselineLabel`, `candidateLabel`,
+  `maxRows`, `theme`.
+- `diffReport(diff, a, b)` — JSON-serializable verdict + inspections +
+  entries (no request/response bodies).
+- `inspectTrace(trace)` → `TraceInspection` aggregates;
+  `verifyTrace(trace)` / `verifyTraceText(text)` → `VerifyResult`
+  (secret-shaped values + un-redacted secret-named keys; findings
+  never echo values; unparseable text throws).
+- `matrixReport`, `matrixMarkdown`, `matrixHtml` — warn-only by
+  default is a frozen product decision, not an implementation detail.
+- `FlightRecorder#wrapTool(name, fn, opts?)` / `#wrapLlm(fn, opts?)`
+  adapters for non-MCP tools / plain LLM functions; same fail-closed
+  replay semantics as `tool()` / `llm()`.
 
 ## Stable: CLI & Action
 
 - Commands `diff / inspect / verify / accept / migrate / matrix`.
+  `diff --json|--write-tools a,b`, `inspect --json`,
+  `matrix --html out.html`. Positional arity is exact — extra paths
+  are usage errors, never silently ignored.
 - Exit codes: `0` ok/identical, `1` drift at/above `--fail-on` (or
   secrets found for `verify`), `2` usage/IO error. Unknown flags and
   bad enum values are usage errors (exit 2) — a typo must never
@@ -58,7 +74,15 @@ listed here is internal and may change in any release.
 ## Stable: helpers
 
 - `canonical`, `fingerprint`, `redactValue`, `stripNoise`, `prepare`,
-  `aggregateSSE`, `scanSecrets`, `captureGitFingerprint`.
+  `aggregateSSE`, `scanSecrets`, `scanSecretKeys`,
+  `captureGitFingerprint`.
+- `canonical` distinguishes non-JSON numbers (`NaN`, `±Infinity`, `-0`),
+  `Date` and `BigInt` instead of colliding them with `null`/`0`/`{}`;
+  non-plain objects (Map/Set/class instances) throw rather than
+  canonicalizing to `{}`. Fingerprints of ordinary JSON are unchanged.
+- `parseTrace` rejects duplicate `seq`/`startSeq`, duplicate
+  matchKey+occurrence and duplicate call identities as corrupt
+  cassettes (the recorder never emits them; replay would be ambiguous).
 - Redaction placeholder format `[REDACTED:<8 hex>]` is frozen (it is
   baked into recorded cassettes' match keys). New secret *patterns*
   may be added in minor releases; removing one is a major bump.
@@ -74,6 +98,7 @@ listed here is internal and may change in any release.
 
 ## Not yet stable
 
-- Plugin/interceptor SPI (roadmap Phase 5, evidence-gated) — does not
-  exist yet; when it lands it starts as experimental.
+- `RecorderOptions.interceptors` / `RecorderInterceptor.onEvent` —
+  experimental observer hook (redacted copies, errors swallowed,
+  no veto/transform). Shape may change in minor releases.
 - Snapshot providers (Phase 3, evidence-gated).

@@ -67,6 +67,94 @@ npx forkpoint accept traces/candidate.jsonl traces/baseline.jsonl
 ```
 
 Exit codes: `0` identical/ok · `1` drift at/above `--fail-on` · `2` usage/IO error.
+`diff`/`inspect` also take `--json`; `diff --write-tools tool1,tool2`
+declares write tools whose names match no built-in write hint;
+`matrix --html out.html` renders the variant table as a report.
+
+## Real demo output
+
+No network, no API keys — `npm run demo` records a fake agent, replays
+it strict, then drifts the prompt (actual output, abridged only by the
+build banner):
+
+```text
+recorded 2 events, toolSchemasHash=6156eb209be3…
+## Trajectory diff: baseline → candidate
+
+✅ **Identical trajectory** (2 steps). No fork point.
+
+drift caught, fail-closed:
+  replay miss: no recorded mcp tool "search" call matches this request. Fail-closed: the live call was NOT executed. Closest recorded candidates: #1 differs at [q]
+```
+
+`npm run demo:report` diffs the committed fixtures
+(`examples/fixtures/baseline.jsonl` vs `fatal-drift.jsonl`, where a
+`write_file` path changed) and writes a self-contained HTML report,
+asserting the report contract as it goes:
+
+```text
+🔀 **First fork at step 2**: `mcp:write_file` — arg-drift (differs at `path`) [FATAL]
+Verdict: **fatal-drift** · same 2 · arg-drift 1 · output-drift 0 · added 0 · removed 0
+HTML report: demo-report.html (9.4 KiB, self-contained)
+```
+
+## HTML report
+
+`forkpoint diff a.jsonl b.jsonl --html report.html` (or `diffHtml()` /
+`matrixHtml()` programmatically) emits **one self-contained file** —
+no CDN, no external assets, works from `file://` and as a CI artifact:
+verdict banner with first-fork callout, stat cards (drift counts,
+token Δ, candidate errors), search + status/severity filters,
+hide-same, collapse-downstream-cascade, expandable redacted
+request/response per drifted step, light/dark (system preference +
+toggle), keyboard navigation (`/` search, `j`/`k` rows, `Enter`
+expand), mobile-readable, print-friendly. Cassette-controlled text is
+HTML-escaped, details are re-redacted before display, and a CSP meta
+(`default-src 'none'`) forbids loading anything external.
+
+## Programmatic API beyond record/replay
+
+Everything the CLI does is importable (see [docs/API.md](docs/API.md)
+for stability): `diffTraces` / `diffMarkdown` / `diffHtml` /
+`diffReport` (JSON report), `inspectTrace` (aggregate stats),
+`verifyTrace` / `verifyTraceText` (secret-shape + secret-key scan),
+`matrixReport` / `matrixMarkdown` / `matrixHtml`, plus adapters
+`recorder.wrapTool(name, fn)` / `recorder.wrapLlm(fn)` for non-MCP
+tools and experimental `interceptors: [{ onEvent }]` observers
+(redacted copies; cannot veto, transform, or break the agent).
+
+## How it compares (positioning, not a shootout)
+
+Different tools answer different questions; this table is about fit,
+not rank. No star counts or benchmark claims about other projects —
+check their docs for current capabilities.
+
+| | agent-forkpoint | promptfoo | Langfuse | HTTP cassette (VCR/Polly-style) |
+|---|---|---|---|---|
+| Core question | where did the trajectory first fork, was it a write? | is the output good (assertions/evals)? | what happened in production (traces)? | replay recorded HTTP in tests |
+| Unit | LLM + MCP call trajectory (JSONL cassette) | test cases + assertions | traces/spans | request/response pairs |
+| Replay | frozen-tools / strict-replay, fail-closed on miss | not a replay lock (eval runs) | observability-first | request-key matching |
+| CI gate | first-fork diff, write drift = fatal, exit codes | assertion pass/fail | via integrations | test assertions you write |
+| Deployment | zero runtime deps, local files, offline | local/CI tooling | platform (self-host or cloud) | library in your test stack |
+| Not for | output-quality scoring, prod observability | trajectory replay gating | offline deterministic replay | MCP semantics, streaming chunk fidelity |
+
+Use forkpoint alongside an eval framework and/or an observability
+platform if you need those; it deliberately does neither job.
+
+## Performance
+
+`npm run bench` (best of 3, this repo's dev VM, Node v24.22.1
+linux/x64 — reproduce locally, absolute numbers vary):
+
+```text
+diff identical 10k: 74ms
+diff last-step drift 10k: 78ms
+diff rewritten 20k (greedy fallback): 19ms
+parseTrace 10k events: 25ms
+serializeTrace 10k events: 12ms
+inspectTrace 10k: 1ms
+diffHtml 1k rows: 14ms
+```
 
 ## Modes
 

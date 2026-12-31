@@ -5,6 +5,7 @@ import { copyFileSync, readFileSync as readFileSync2, writeFileSync as writeFile
 import { resolve } from "node:path";
 
 // src/normalize.ts
+import { createHash } from "node:crypto";
 var MAX_DEPTH = 256;
 function guardDepth(depth) {
   if (depth > MAX_DEPTH) throw new Error(`value nested deeper than ${MAX_DEPTH} levels (refusing to process)`);
@@ -13,8 +14,23 @@ function canonical(value) {
   return canonicalInner(value, 0, /* @__PURE__ */ new Set());
 }
 function canonicalInner(value, depth, seen) {
+  if (typeof value === "number") {
+    if (Number.isNaN(value)) return '"#NaN"';
+    if (value === Infinity) return '"#Infinity"';
+    if (value === -Infinity) return '"#-Infinity"';
+    if (Object.is(value, -0)) return '"#-0"';
+    return JSON.stringify(value);
+  }
+  if (typeof value === "bigint") return `"#bigint:${value.toString()}"`;
   if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
   guardDepth(depth);
+  if (value instanceof Date) return JSON.stringify(`#date:${value.toISOString()}`);
+  const proto = Object.getPrototypeOf(value);
+  if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) {
+    throw new Error(
+      `canonical: ${value.constructor?.name ?? "non-plain object"} is not JSON-shaped; convert it to plain data before recording`
+    );
+  }
   if (seen.has(value)) throw new Error("circular structure cannot be canonicalized");
   seen.add(value);
   try {
@@ -39,6 +55,10 @@ function canonicalInner(value, depth, seen) {
     seen.delete(value);
   }
 }
+function sha256(text) {
+  return createHash("sha256").update(text).digest("hex");
+}
+var SECRET_KEY = /^(authorization|proxy-authorization|api[-_]?key|apikey|x-api-key|x-auth-token|token|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|password|passwd|secret|client[-_]?secret|aws[-_]?secret[-_]?access[-_]?key|private[-_]?key|cookie|set-cookie|session|session[-_]?id|credential|credentials|auth)$/i;
 var SECRET_VALUE = new RegExp([
   String.raw`([Bb][Ee][Aa][Rr][Ee][Rr]\s+|[Bb][Aa][Ss][Ii][Cc]\s+)[A-Za-z0-9._\-+/=]{8,}`,
   String.raw`sk-[A-Za-z0-9_\-]{8,}`,
@@ -54,6 +74,41 @@ var SECRET_VALUE = new RegExp([
   String.raw`-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----`,
   String.raw`([a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:)[^\s/@]+@`
 ].join("|"), "g");
+function placeholder(secret) {
+  return `[REDACTED:${sha256(secret).slice(0, 8)}]`;
+}
+function setOwn(out, k, v) {
+  if (k === "__proto__" || k === "constructor" || k === "prototype") {
+    Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
+  } else out[k] = v;
+}
+function redactValue(value) {
+  return redactInner(value, 0, /* @__PURE__ */ new Set());
+}
+function redactInner(value, depth, seen) {
+  if (typeof value === "string") {
+    return value.replace(SECRET_VALUE, (m, authPrefix, urlPrefix) => authPrefix ? `${authPrefix}${placeholder(m)}` : urlPrefix ? `${urlPrefix}${placeholder(m.slice(urlPrefix.length, -1))}@` : placeholder(m));
+  }
+  if (value === null || typeof value !== "object") return value;
+  if (value instanceof Date) return value;
+  guardDepth(depth);
+  if (seen.has(value)) throw new Error("circular structure cannot be redacted");
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) return value.map((v) => redactInner(v, depth + 1, seen));
+    const out = {};
+    const entries = Object.entries(value);
+    const nameVal = entries.find(([k]) => k === "name" || k === "key")?.[1];
+    const siblingSecret = typeof nameVal === "string" && SECRET_KEY.test(nameVal.trim());
+    for (const [k, v] of entries) {
+      const secret = (SECRET_KEY.test(k) || siblingSecret && k === "value") && v !== null && v !== void 0;
+      setOwn(out, k, secret ? placeholder(typeof v === "string" ? v : canonical(v)) : redactInner(v, depth + 1, seen));
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
 function differingPaths(a, b, path = "", depth = 0) {
   if (a === b) return [];
   if (depth > 3 || a === null || b === null || typeof a !== "object" || typeof b !== "object") {
@@ -78,6 +133,210 @@ function scanSecrets(text) {
   const haystack = decoded === text ? text : `${text}
 ${decoded}`;
   return [...haystack.matchAll(SECRET_SCAN)].filter((m) => !m[0].includes("[REDACTED:")).map((m) => `${m[0].slice(0, 6)}\u2026(${m[0].length} chars)`);
+}
+var PLACEHOLDER = /^\[REDACTED:[0-9a-f]{8}\]$/;
+function scanSecretKeys(value) {
+  const out = [];
+  const walk = (v, path, depth, seen) => {
+    if (v === null || typeof v !== "object" || depth > MAX_DEPTH || seen.has(v)) return;
+    seen.add(v);
+    try {
+      if (Array.isArray(v)) {
+        v.forEach((x, i) => walk(x, `${path}.${i}`, depth + 1, seen));
+        return;
+      }
+      const entries = Object.entries(v);
+      const nameVal = entries.find(([k]) => k === "name" || k === "key")?.[1];
+      const siblingSecret = typeof nameVal === "string" && SECRET_KEY.test(nameVal.trim());
+      for (const [k, val] of entries) {
+        const p = path ? `${path}.${k}` : k;
+        const secretKey = SECRET_KEY.test(k) || siblingSecret && k === "value";
+        if (secretKey && val !== null && val !== void 0 && val !== "" && !(typeof val === "string" && PLACEHOLDER.test(val))) {
+          out.push(p);
+          continue;
+        }
+        walk(val, p, depth + 1, seen);
+      }
+    } finally {
+      seen.delete(v);
+    }
+  };
+  walk(value, "", 0, /* @__PURE__ */ new Set());
+  return out;
+}
+
+// src/store.ts
+import { readFileSync, writeFileSync, appendFileSync, statSync } from "node:fs";
+function serializeTrace(trace) {
+  return [JSON.stringify(trace.header), ...trace.events.map((e) => JSON.stringify(e))].join("\n") + "\n";
+}
+var KINDS = /* @__PURE__ */ new Set(["llm", "mcp", "http"]);
+var STATUSES = /* @__PURE__ */ new Set(["ok", "error", "aborted"]);
+function isPlainObject(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+function nonNegInt(v) {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+}
+function optString(v) {
+  return v === void 0 || typeof v === "string" && v.length <= 4096;
+}
+function parseTrace(text, opts = {}) {
+  const maxEvents = opts.maxEvents ?? 1e6;
+  const maxLineBytes = opts.maxLineBytes ?? 16 * 1024 * 1024;
+  const maxTotalBytes = opts.maxTotalBytes ?? 256 * 1024 * 1024;
+  if (Buffer.byteLength(text, "utf8") > maxTotalBytes) {
+    throw new Error(`trace exceeds ${maxTotalBytes} bytes (refusing to parse; raise maxTotalBytes if this is a legit long run)`);
+  }
+  const rawLines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
+  const lines = [];
+  rawLines.forEach((l, i) => {
+    if (l.trim().length > 0) lines.push({ text: l, lineNo: i + 1 });
+  });
+  if (lines.length === 0) throw new Error("empty trace");
+  if (lines.length - 1 > maxEvents) {
+    throw new Error(`trace has ${lines.length - 1} events, over the ${maxEvents} ceiling (raise maxEvents if legit)`);
+  }
+  const parseLine = (l) => {
+    if (Buffer.byteLength(l.text, "utf8") > maxLineBytes) {
+      throw new Error(`line ${l.lineNo} exceeds ${maxLineBytes} bytes (refusing to parse)`);
+    }
+    try {
+      return JSON.parse(l.text);
+    } catch {
+      throw new Error(`invalid JSON at line ${l.lineNo}`);
+    }
+  };
+  const headerRaw = parseLine(lines[0]);
+  if (!isPlainObject(headerRaw) || headerRaw["type"] !== "header") {
+    throw new Error('invalid trace header (expected type "header")');
+  }
+  const header = headerRaw;
+  if (header.schemaVersion !== 1 && header.schemaVersion !== 2) {
+    throw new Error(
+      `unsupported trace schemaVersion ${String(header.schemaVersion)} (this forkpoint reads 1-2; upgrade agent-forkpoint to read this cassette)`
+    );
+  }
+  if (typeof header.traceId !== "string" || header.traceId.length === 0 || header.traceId.length > 4096 || typeof header.createdAt !== "string" || header.createdAt.length > 4096 || !optString(header.toolSchemasHash) || !optString(header.systemPromptHash) || !optString(header.gitSha) || !optString(header.dirtyTreeHash) || header.seqSemantics !== void 0 && header.seqSemantics !== "start" && header.seqSemantics !== "completion") {
+    throw new Error("invalid trace header fields (traceId/createdAt must be strings)");
+  }
+  const events = lines.slice(1).map((l) => {
+    const raw = parseLine(l);
+    const bad = () => {
+      throw new Error(`invalid event at line ${l.lineNo}`);
+    };
+    if (!isPlainObject(raw)) bad();
+    const e = raw;
+    if (e.type !== "event" || typeof e.matchKey !== "string" || e.matchKey.length === 0 || e.matchKey.length > 4096 || !nonNegInt(e.seq) || e.startSeq !== void 0 && !nonNegInt(e.startSeq) || e.endSeq !== void 0 && !nonNegInt(e.endSeq) || typeof e.kind !== "string" || !KINDS.has(e.kind) || !STATUSES.has(e.status) || !nonNegInt(e.occurrence) || typeof e.durationMs !== "number" || !Number.isFinite(e.durationMs) || e.durationMs < 0 || !optString(e.tool) || !optString(e.model) || !optString(e.callId) || !optString(e.parentId) || !optString(e.parallelGroupId) || e.attempt !== void 0 && !nonNegInt(e.attempt) || e.usage !== void 0 && (!isPlainObject(e.usage) || e.usage.inputTokens !== void 0 && !nonNegInt(e.usage.inputTokens) || e.usage.outputTokens !== void 0 && !nonNegInt(e.usage.outputTokens)) || !("request" in e) || !("response" in e)) {
+      bad();
+    }
+    return e;
+  });
+  const seenSeq = /* @__PURE__ */ new Set();
+  const seenStart = /* @__PURE__ */ new Set();
+  const seenOccurrence = /* @__PURE__ */ new Set();
+  const seenIdentity = /* @__PURE__ */ new Set();
+  for (const e of events) {
+    if (seenSeq.has(e.seq)) throw new Error(`duplicate seq ${e.seq} in trace (corrupt cassette)`);
+    seenSeq.add(e.seq);
+    if (e.startSeq !== void 0) {
+      if (seenStart.has(e.startSeq)) throw new Error(`duplicate startSeq ${e.startSeq} in trace (corrupt cassette)`);
+      seenStart.add(e.startSeq);
+    }
+    if (e.callId !== void 0) {
+      const k = `${e.parentId ?? ""}\0${e.callId}\0${e.attempt ?? 0}`;
+      if (seenIdentity.has(k)) {
+        throw new Error(`duplicate call identity (parentId=${e.parentId ?? "-"}, callId=${e.callId}, attempt=${e.attempt ?? 0}) in trace (corrupt cassette)`);
+      }
+      seenIdentity.add(k);
+    } else {
+      const k = `${e.matchKey}\0${e.occurrence}`;
+      if (seenOccurrence.has(k)) {
+        throw new Error(`duplicate matchKey+occurrence (${e.matchKey.slice(0, 8)}\u2026 #${e.occurrence}) in trace (corrupt cassette)`);
+      }
+      seenOccurrence.add(k);
+    }
+  }
+  return { header, events };
+}
+function migrateTrace(trace) {
+  if (trace.header.schemaVersion === 2) return trace;
+  return {
+    header: { ...trace.header, schemaVersion: 2, seqSemantics: "completion" },
+    events: trace.events.map((e) => ({ ...e, endSeq: e.endSeq ?? e.seq }))
+  };
+}
+function readTrace(path, opts = {}) {
+  const maxTotalBytes = opts.maxTotalBytes ?? 256 * 1024 * 1024;
+  const size = statSync(path).size;
+  if (size > maxTotalBytes) {
+    throw new Error(`${path} is ${size} bytes, over the ${maxTotalBytes} ceiling (refusing to read)`);
+  }
+  return parseTrace(readFileSync(path, "utf8"), opts);
+}
+
+// src/inspect.ts
+function percentile(sorted, q) {
+  if (sorted.length === 0) return 0;
+  return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))];
+}
+function inspectTrace(trace) {
+  const byKind = { llm: 0, mcp: 0, http: 0 };
+  const byStatus = { ok: 0, error: 0, aborted: 0 };
+  const labels = /* @__PURE__ */ new Map();
+  const durations = [];
+  const groups = /* @__PURE__ */ new Set();
+  let replayed = 0, withCallId = 0, input = 0, output = 0;
+  for (const e of trace.events) {
+    byKind[e.kind]++;
+    byStatus[e.status]++;
+    const label2 = e.kind === "mcp" ? `mcp:${e.tool ?? "?"}` : `${e.kind}:${e.model ?? "?"}`;
+    labels.set(label2, (labels.get(label2) ?? 0) + 1);
+    durations.push(e.durationMs);
+    if (e.replayed) replayed++;
+    if (e.callId !== void 0) withCallId++;
+    if (e.parallelGroupId !== void 0) groups.add(e.parallelGroupId);
+    input += e.usage?.inputTokens ?? 0;
+    output += e.usage?.outputTokens ?? 0;
+  }
+  durations.sort((x, y) => x - y);
+  return {
+    traceId: trace.header.traceId,
+    schemaVersion: trace.header.schemaVersion,
+    createdAt: trace.header.createdAt,
+    events: trace.events.length,
+    byKind,
+    byStatus,
+    byLabel: [...labels.entries()].map(([label2, count]) => ({ label: label2, count })).sort((x, y) => y.count - x.count || x.label.localeCompare(y.label)),
+    replayed,
+    durationMs: {
+      total: durations.reduce((s, d) => s + d, 0),
+      max: durations[durations.length - 1] ?? 0,
+      p50: percentile(durations, 0.5),
+      p95: percentile(durations, 0.95)
+    },
+    tokens: { input, output, total: input + output },
+    withCallId,
+    parallelGroups: groups.size,
+    ...trace.header.toolSchemasHash ? { toolSchemasHash: trace.header.toolSchemasHash } : {},
+    ...trace.header.gitSha ? { gitSha: trace.header.gitSha } : {}
+  };
+}
+function verifyTrace(trace) {
+  const secretShapes = scanSecrets(serializeTrace(trace));
+  const secretKeys = [];
+  trace.events.forEach((e, i) => {
+    for (const p of scanSecretKeys(e.request)) secretKeys.push(`events[${i}].request.${p}`);
+    for (const p of scanSecretKeys(e.response)) secretKeys.push(`events[${i}].response.${p}`);
+  });
+  return { ok: secretShapes.length === 0 && secretKeys.length === 0, secretShapes, secretKeys };
+}
+function verifyTraceText(text) {
+  const trace = parseTrace(text);
+  const result = verifyTrace(trace);
+  const rawShapes = scanSecrets(text).filter((s) => !result.secretShapes.includes(s));
+  const secretShapes = [...result.secretShapes, ...rawShapes];
+  return { ok: secretShapes.length === 0 && result.secretKeys.length === 0, secretShapes, secretKeys: result.secretKeys };
 }
 
 // src/diff.ts
@@ -325,108 +584,136 @@ function diffMarkdown(diff, aName = "baseline", bName = "candidate") {
 function esc(s) {
   return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
-function diffHtml(diff, a, b) {
-  const rows = diff.entries.map((e, i) => {
-    const cls = e.status === "same" ? "same" : e.severity;
-    const fork = i === diff.firstFork ? " \u2B05 FIRST FORK" : e.downstream ? " (downstream)" : "";
-    return `<tr class="${cls}"><td>${i}</td><td><code>${esc(e.label)}</code></td><td>${esc(e.status)}${fork}</td><td>${esc(e.severity)}</td><td>${esc((e.differingPaths ?? []).join(", "))}</td></tr>`;
-  }).join("\n");
-  return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Trajectory diff \u2014 ${esc(diff.verdict)}</title>
-<style>body{font-family:system-ui,sans-serif;margin:2rem;background:#0d1117;color:#e6edf3}
-table{border-collapse:collapse;width:100%}td,th{border:1px solid #30363d;padding:.4rem .6rem;text-align:left}
-tr.fatal{background:#3d1418}tr.warn{background:#33270a}tr.same{opacity:.55}code{color:#79c0ff}</style></head>
-<body><h1>Trajectory diff</h1>
-<p>Baseline <code>${esc(a.header.traceId)}</code> (${a.events.length} steps) \u2192 candidate <code>${esc(b.header.traceId)}</code> (${b.events.length} steps).
-Verdict: <strong>${esc(diff.verdict)}</strong>${diff.firstFork !== null ? `, first fork at step ${diff.firstFork}` : ""}.</p>
-<table><tr><th>#</th><th>step</th><th>status</th><th>severity</th><th>differing paths</th></tr>
-${rows}</table></body></html>
-`;
-}
-
-// src/store.ts
-import { readFileSync, writeFileSync, appendFileSync, statSync } from "node:fs";
-function serializeTrace(trace) {
-  return [JSON.stringify(trace.header), ...trace.events.map((e) => JSON.stringify(e))].join("\n") + "\n";
-}
-var KINDS = /* @__PURE__ */ new Set(["llm", "mcp", "http"]);
-var STATUSES = /* @__PURE__ */ new Set(["ok", "error", "aborted"]);
-function isPlainObject(v) {
-  return v !== null && typeof v === "object" && !Array.isArray(v);
-}
-function nonNegInt(v) {
-  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
-}
-function optString(v) {
-  return v === void 0 || typeof v === "string" && v.length <= 4096;
-}
-function parseTrace(text, opts = {}) {
-  const maxEvents = opts.maxEvents ?? 1e6;
-  const maxLineBytes = opts.maxLineBytes ?? 16 * 1024 * 1024;
-  const maxTotalBytes = opts.maxTotalBytes ?? 256 * 1024 * 1024;
-  if (Buffer.byteLength(text, "utf8") > maxTotalBytes) {
-    throw new Error(`trace exceeds ${maxTotalBytes} bytes (refusing to parse; raise maxTotalBytes if this is a legit long run)`);
-  }
-  const rawLines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
-  const lines = [];
-  rawLines.forEach((l, i) => {
-    if (l.trim().length > 0) lines.push({ text: l, lineNo: i + 1 });
-  });
-  if (lines.length === 0) throw new Error("empty trace");
-  if (lines.length - 1 > maxEvents) {
-    throw new Error(`trace has ${lines.length - 1} events, over the ${maxEvents} ceiling (raise maxEvents if legit)`);
-  }
-  const parseLine = (l) => {
-    if (Buffer.byteLength(l.text, "utf8") > maxLineBytes) {
-      throw new Error(`line ${l.lineNo} exceeds ${maxLineBytes} bytes (refusing to parse)`);
-    }
-    try {
-      return JSON.parse(l.text);
-    } catch {
-      throw new Error(`invalid JSON at line ${l.lineNo}`);
-    }
-  };
-  const headerRaw = parseLine(lines[0]);
-  if (!isPlainObject(headerRaw) || headerRaw["type"] !== "header") {
-    throw new Error('invalid trace header (expected type "header")');
-  }
-  const header = headerRaw;
-  if (header.schemaVersion !== 1 && header.schemaVersion !== 2) {
-    throw new Error(
-      `unsupported trace schemaVersion ${String(header.schemaVersion)} (this forkpoint reads 1-2; upgrade agent-forkpoint to read this cassette)`
-    );
-  }
-  if (typeof header.traceId !== "string" || header.traceId.length === 0 || header.traceId.length > 4096 || typeof header.createdAt !== "string" || header.createdAt.length > 4096 || !optString(header.toolSchemasHash) || !optString(header.systemPromptHash) || !optString(header.gitSha) || !optString(header.dirtyTreeHash) || header.seqSemantics !== void 0 && header.seqSemantics !== "start" && header.seqSemantics !== "completion") {
-    throw new Error("invalid trace header fields (traceId/createdAt must be strings)");
-  }
-  const events = lines.slice(1).map((l) => {
-    const raw = parseLine(l);
-    const bad = () => {
-      throw new Error(`invalid event at line ${l.lineNo}`);
-    };
-    if (!isPlainObject(raw)) bad();
-    const e = raw;
-    if (e.type !== "event" || typeof e.matchKey !== "string" || e.matchKey.length > 4096 || !nonNegInt(e.seq) || e.startSeq !== void 0 && !nonNegInt(e.startSeq) || e.endSeq !== void 0 && !nonNegInt(e.endSeq) || typeof e.kind !== "string" || !KINDS.has(e.kind) || !STATUSES.has(e.status) || !nonNegInt(e.occurrence) || typeof e.durationMs !== "number" || !Number.isFinite(e.durationMs) || e.durationMs < 0 || !optString(e.tool) || !optString(e.model) || !optString(e.callId) || !optString(e.parentId) || !optString(e.parallelGroupId) || e.attempt !== void 0 && !nonNegInt(e.attempt) || e.usage !== void 0 && (!isPlainObject(e.usage) || e.usage.inputTokens !== void 0 && !nonNegInt(e.usage.inputTokens) || e.usage.outputTokens !== void 0 && !nonNegInt(e.usage.outputTokens)) || !("request" in e) || !("response" in e)) {
-      bad();
-    }
-    return e;
-  });
-  return { header, events };
-}
-function migrateTrace(trace) {
-  if (trace.header.schemaVersion === 2) return trace;
+function diffReport(diff, a, b) {
   return {
-    header: { ...trace.header, schemaVersion: 2, seqSemantics: "completion" },
-    events: trace.events.map((e) => ({ ...e, endSeq: e.endSeq ?? e.seq }))
+    verdict: diff.verdict,
+    firstFork: diff.firstFork,
+    summary: diff.summary,
+    tokenDeltaPct: diff.tokenDeltaPct,
+    baseline: inspectTrace(a),
+    candidate: inspectTrace(b),
+    entries: diff.entries
   };
 }
-function readTrace(path, opts = {}) {
-  const maxTotalBytes = opts.maxTotalBytes ?? 256 * 1024 * 1024;
-  const size = statSync(path).size;
-  if (size > maxTotalBytes) {
-    throw new Error(`${path} is ${size} bytes, over the ${maxTotalBytes} ceiling (refusing to read)`);
+function prettyTruncated(value, cap = 2e3) {
+  let text;
+  try {
+    text = JSON.stringify(redactValue(value), null, 2) ?? "null";
+  } catch {
+    text = "(unserializable)";
   }
-  return parseTrace(readFileSync(path, "utf8"), opts);
+  return text.length > cap ? `${text.slice(0, cap)}
+\u2026 [truncated ${text.length - cap} chars]` : text;
+}
+function diffHtml(diff, a, b, opts = {}) {
+  const maxRows = opts.maxRows ?? 2e3;
+  const title = opts.title ?? "Trajectory diff";
+  const aLabel = opts.baselineLabel ?? a.header.traceId;
+  const bLabel = opts.candidateLabel ?? b.header.traceId;
+  const shown = diff.entries.map((e, i) => [e, i]).filter(([, i]) => i < maxRows || i === diff.firstFork);
+  const hiddenCount = diff.entries.length - shown.length;
+  const downstreamCount = diff.entries.filter((e) => e.downstream).length;
+  const report = diffReport(diff, a, b);
+  const stat = (k, v) => `<div class="stat"><span class="stat-v">${esc(String(v))}</span><span class="stat-k">${esc(k)}</span></div>`;
+  const rows = shown.map(([e, i]) => {
+    const isFork = i === diff.firstFork;
+    const ea = e.aIndex !== void 0 ? a.events[e.aIndex] : void 0;
+    const eb = e.bIndex !== void 0 ? b.events[e.bIndex] : void 0;
+    const detail = e.status === "same" ? "" : `<details><summary>request / response (redacted)</summary><div class="cols"><div><h4>baseline</h4><pre>${esc(prettyTruncated(ea ? { request: ea.request, response: ea.response, status: ea.status } : null))}</pre></div><div><h4>candidate</h4><pre>${esc(prettyTruncated(eb ? { request: eb.request, response: eb.response, status: eb.status } : null))}</pre></div></div></details>`;
+    const search = `${e.label} ${e.status} ${e.severity} ${(e.differingPaths ?? []).join(" ")}`.toLowerCase();
+    return `<tr tabindex="0" id="row-${i}" class="${e.status === "same" ? "same" : e.severity}${isFork ? " fork" : ""}${e.downstream ? " downstream" : ""}" data-status="${esc(e.status)}" data-severity="${esc(e.severity)}" data-search="${esc(search)}"><td>${i}</td><td><code>${esc(e.label)}</code>${isFork ? ' <span class="badge fork-badge">\u2B05 FIRST FORK</span>' : ""}${e.downstream ? ' <span class="badge">downstream</span>' : ""}${detail}</td><td>${esc(e.status)}</td><td><span class="sev sev-${esc(e.severity)}">${esc(e.severity)}</span></td><td>${esc((e.differingPaths ?? []).join(", "))}</td></tr>`;
+  }).join("\n");
+  const forkEntry = diff.firstFork !== null ? diff.entries[diff.firstFork] : null;
+  return `<!doctype html>
+<html lang="en"${opts.theme && opts.theme !== "auto" ? ` data-theme="${opts.theme}"` : ""}><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>${esc(title)} \u2014 ${esc(diff.verdict)}</title>
+<style>
+:root{--bg:#fff;--fg:#1a1d21;--muted:#5b6470;--card:#f4f6f8;--border:#d6dce2;--code:#0b5cad;--fatal-bg:#fdecec;--warn-bg:#fff4d6;--fork:#b3261e;--focus:#0b5cad}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0d1117;--fg:#e6edf3;--muted:#9aa7b4;--card:#161b22;--border:#30363d;--code:#79c0ff;--fatal-bg:#3d1418;--warn-bg:#33270a;--fork:#ff7b72;--focus:#79c0ff}}
+:root[data-theme="dark"]{--bg:#0d1117;--fg:#e6edf3;--muted:#9aa7b4;--card:#161b22;--border:#30363d;--code:#79c0ff;--fatal-bg:#3d1418;--warn-bg:#33270a;--fork:#ff7b72;--focus:#79c0ff}
+*{box-sizing:border-box}body{font-family:system-ui,-apple-system,sans-serif;margin:0 auto;max-width:1100px;padding:1.5rem 1rem 3rem;background:var(--bg);color:var(--fg);line-height:1.45}
+h1{font-size:1.4rem;margin:.2rem 0}.sub{color:var(--muted)}code{color:var(--code);word-break:break-all}
+.banner{border:1px solid var(--border);border-left:6px solid var(--muted);background:var(--card);border-radius:8px;padding:.8rem 1rem;margin:1rem 0}
+.banner.fatal-drift{border-left-color:var(--fork)}.banner.identical{border-left-color:#2da44e}.banner.drift{border-left-color:#d29922}
+.stats{display:flex;flex-wrap:wrap;gap:.6rem;margin:1rem 0}.stat{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:.5rem .8rem;display:flex;flex-direction:column;min-width:6.5rem}
+.stat-v{font-size:1.15rem;font-weight:650}.stat-k{color:var(--muted);font-size:.78rem;text-transform:uppercase;letter-spacing:.04em}
+.controls{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;margin:1rem 0;position:sticky;top:0;background:var(--bg);padding:.5rem 0;z-index:2}
+.controls input[type=search]{flex:1 1 12rem;padding:.45rem .6rem;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg)}
+.controls select,.controls button{padding:.45rem .6rem;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--fg);cursor:pointer}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+table{border-collapse:collapse;width:100%}td,th{border:1px solid var(--border);padding:.45rem .6rem;text-align:left;vertical-align:top}
+tr.fatal{background:var(--fatal-bg)}tr.warn{background:var(--warn-bg)}tr.same{opacity:.55}
+tr.fork{box-shadow:inset 4px 0 0 var(--fork);font-weight:600}
+.badge{font-size:.72rem;border:1px solid var(--border);border-radius:999px;padding:.05rem .45rem;color:var(--muted);white-space:nowrap}
+.fork-badge{color:var(--fork);border-color:var(--fork);font-weight:700}
+.sev-fatal{color:var(--fork);font-weight:700}.sev-warn{color:#b07d10;font-weight:600}
+details{margin-top:.4rem}summary{cursor:pointer;color:var(--muted);font-size:.85rem}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:.8rem}.cols h4{margin:.4rem 0 .2rem;font-size:.8rem;color:var(--muted)}
+pre{background:var(--card);border:1px solid var(--border);border-radius:6px;padding:.6rem;overflow:auto;font-size:.78rem;max-height:22rem;white-space:pre-wrap;word-break:break-word}
+[hidden]{display:none!important}.kbd{border:1px solid var(--border);border-bottom-width:2px;border-radius:4px;padding:0 .3rem;font-size:.8em}
+@media (max-width:640px){.cols{grid-template-columns:1fr}td,th{padding:.35rem .4rem;font-size:.9rem}.stat{min-width:5.2rem}}
+@media print{.controls{display:none}body{max-width:none}tr.same{opacity:1}}
+</style></head>
+<body>
+<h1>${esc(title)}</h1>
+<p class="sub">Baseline <code>${esc(aLabel)}</code> (${a.events.length} steps) \u2192 candidate <code>${esc(bLabel)}</code> (${b.events.length} steps) \xB7 generated by agent-forkpoint \xB7 self-contained, no external assets</p>
+<div class="banner ${esc(diff.verdict)}" role="status"><strong>Verdict: ${esc(diff.verdict)}</strong>${forkEntry && diff.firstFork !== null ? ` \u2014 first fork at step <a href="#row-${diff.firstFork}">${diff.firstFork}</a>: <code>${esc(forkEntry.label)}</code> ${esc(forkEntry.status)} [${esc(forkEntry.severity.toUpperCase())}]` + (forkEntry.differingPaths?.length ? `, differs at ${esc(forkEntry.differingPaths.join(", "))}` : "") + (downstreamCount ? `. ${downstreamCount} downstream step(s) after the fork are likely cascade \u2014 fix the fork first.` : "") : " \u2014 trajectories are identical. No fork point."}</div>
+<div class="stats">
+${stat("steps", diff.entries.length)}${stat("same", diff.summary.same)}${stat("arg-drift", diff.summary["arg-drift"])}${stat("output-drift", diff.summary["output-drift"])}${stat("added", diff.summary.added)}${stat("removed", diff.summary.removed)}${stat("order-drift", diff.summary["order-drift"])}${stat("tokens \u0394", diff.tokenDeltaPct === null ? "\u2014" : `${diff.tokenDeltaPct >= 0 ? "+" : ""}${diff.tokenDeltaPct}%`)}${stat("candidate tokens", report.candidate.tokens.total)}${stat("candidate errors", report.candidate.byStatus.error + report.candidate.byStatus.aborted)}
+</div>
+<div class="controls" role="search">
+<input type="search" id="q" placeholder="Filter steps\u2026  ( / to focus )" aria-label="Filter steps">
+<select id="f-status" aria-label="Filter by status"><option value="">all statuses</option>${["same", "arg-drift", "output-drift", "added", "removed", "order-drift"].map((s) => `<option value="${s}">${s}</option>`).join("")}</select>
+<select id="f-sev" aria-label="Filter by severity"><option value="">all severities</option><option value="fatal">fatal</option><option value="warn">warn</option><option value="info">info</option></select>
+<label><input type="checkbox" id="hide-same"> hide same</label>
+${downstreamCount ? `<button type="button" id="toggle-cascade" aria-expanded="true">Collapse downstream cascade (${downstreamCount})</button>` : ""}
+<button type="button" id="theme" aria-label="Toggle color theme">\u25D0 theme</button>
+<span class="sub" id="count" aria-live="polite"></span>
+</div>
+<p class="sub">Keyboard: <span class="kbd">/</span> search \xB7 <span class="kbd">j</span>/<span class="kbd">k</span> move between rows \xB7 <span class="kbd">Enter</span> expand row details</p>
+<table><thead><tr><th>#</th><th>step</th><th>status</th><th>severity</th><th>differing paths</th></tr></thead>
+<tbody>
+${rows}
+</tbody></table>
+${hiddenCount > 0 ? `<p class="sub">\u2026 ${hiddenCount} more row(s) not rendered (maxRows=${maxRows}); use --json / diffReport for the full entry list.</p>` : ""}
+<script>
+(function(){
+"use strict";
+var rows=[].slice.call(document.querySelectorAll("tbody tr"));
+var q=document.getElementById("q"),fs=document.getElementById("f-status"),fv=document.getElementById("f-sev"),
+hs=document.getElementById("hide-same"),count=document.getElementById("count"),cascade=true;
+function apply(){var needle=q.value.trim().toLowerCase(),n=0;
+rows.forEach(function(r){var show=(!needle||r.dataset.search.indexOf(needle)>=0)
+&&(!fs.value||r.dataset.status===fs.value)&&(!fv.value||r.dataset.severity===fv.value)
+&&!(hs.checked&&r.dataset.status==="same")
+&&!(!cascade&&r.classList.contains("downstream"));
+r.hidden=!show;if(show)n++;});
+count.textContent=n+" / "+rows.length+" rows";}
+[q,fs,fv,hs].forEach(function(el){el.addEventListener("input",apply);el.addEventListener("change",apply);});
+var tc=document.getElementById("toggle-cascade");
+if(tc)tc.addEventListener("click",function(){cascade=!cascade;tc.setAttribute("aria-expanded",String(cascade));
+tc.textContent=(cascade?"Collapse":"Expand")+" downstream cascade";apply();});
+document.getElementById("theme").addEventListener("click",function(){
+var cur=document.documentElement.getAttribute("data-theme");
+var dark=cur?cur==="dark":window.matchMedia("(prefers-color-scheme: dark)").matches;
+document.documentElement.setAttribute("data-theme",dark?"light":"dark");});
+document.addEventListener("keydown",function(ev){
+if(ev.key==="/"&&document.activeElement!==q){ev.preventDefault();q.focus();return;}
+if(ev.target===q||ev.target.tagName==="SELECT")return;
+var visible=rows.filter(function(r){return !r.hidden;});
+var idx=visible.indexOf(document.activeElement);
+if(ev.key==="j"||ev.key==="k"){ev.preventDefault();
+var next=visible[Math.max(0,Math.min(visible.length-1,idx+(ev.key==="j"?1:-1)))];
+if(next)next.focus();}
+if(ev.key==="Enter"&&idx>=0){var d=document.activeElement.querySelector("details");
+if(d){ev.preventDefault();d.open=!d.open;}}});
+apply();
+})();
+</script>
+</body></html>
+`;
 }
 
 // src/matrix.ts
@@ -465,17 +752,48 @@ function matrixMarkdown(rows, baselineLabel = "baseline") {
   lines.push("", "_Warn-only by default: matrix reds are sampling signals, not a gate._", "");
   return lines.join("\n");
 }
+function escHtml(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function matrixHtml(rows, baselineLabel = "baseline") {
+  const body = rows.map((r) => {
+    const drift = r.summary["arg-drift"] + r.summary["output-drift"] + r.summary.added + r.summary.removed + r.summary["order-drift"];
+    return `<tr class="${escHtml(r.verdict)}"><td><code>${escHtml(r.label)}</code></td><td>${escHtml(r.verdict)}</td><td>${r.firstFork === null ? "\u2014" : `#${r.firstFork} ${escHtml(r.firstForkLabel ?? "")}`}</td><td>${drift}</td><td>${r.tokens}</td><td>${r.tokenDeltaPct === null ? "\u2014" : `${r.tokenDeltaPct >= 0 ? "+" : ""}${r.tokenDeltaPct.toFixed(1)}%`}</td></tr>`;
+  }).join("\n");
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Trajectory matrix \u2014 ${escHtml(baselineLabel)}</title>
+<style>
+:root{--bg:#fff;--fg:#1a1d21;--border:#d6dce2;--card:#f4f6f8;--code:#0b5cad}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6edf3;--border:#30363d;--card:#161b22;--code:#79c0ff}}
+body{font-family:system-ui,sans-serif;margin:0 auto;max-width:900px;padding:1.5rem 1rem;background:var(--bg);color:var(--fg)}
+table{border-collapse:collapse;width:100%}td,th{border:1px solid var(--border);padding:.45rem .6rem;text-align:left}
+tr.fatal-drift{background:#fdecec}tr.drift{background:#fff4d6}
+@media (prefers-color-scheme:dark){tr.fatal-drift{background:#3d1418}tr.drift{background:#33270a}}
+code{color:var(--code);word-break:break-all}.sub{opacity:.75}
+</style></head>
+<body><h1>Trajectory matrix</h1>
+<p class="sub">Baseline <code>${escHtml(baselineLabel)}</code> \xB7 ${rows.length} variant(s) \xB7 warn-only by default: matrix reds are sampling signals, not a gate.</p>
+<table><thead><tr><th>variant</th><th>verdict</th><th>first fork</th><th>drift steps</th><th>tokens</th><th>\u0394 tokens</th></tr></thead>
+<tbody>
+${body}
+</tbody></table></body></html>
+`;
+}
 
 // src/cli.ts
 var HELP = `forkpoint \u2014 Agent Flight Recorder
 
 Usage:
-  forkpoint diff <baseline.jsonl> <candidate.jsonl> [--md] [--html <out.html>] [--fail-on fatal|warn|never]
-  forkpoint inspect <trace.jsonl>
+  forkpoint diff <baseline.jsonl> <candidate.jsonl> [--md] [--json] [--html <out.html>]
+                 [--fail-on fatal|warn|never] [--write-tools tool1,tool2]
+  forkpoint inspect <trace.jsonl> [--json]
   forkpoint verify <trace.jsonl>          Scan for un-redacted secrets (pre-commit)
   forkpoint accept <candidate.jsonl> <baseline.jsonl>   Promote candidate to baseline
   forkpoint migrate <trace.jsonl> [out.jsonl]   Upgrade a v1 cassette to schema v2 (default: in place)
-  forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--fail-on never|warn|fatal]
+  forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--html <out.html>] [--fail-on never|warn|fatal]
                                                 Multi-variant verdict table (warn-only unless --fail-on)
 
 Exit codes: 0 = identical / ok, 1 = drift at/above --fail-on (default: fatal), 2 = usage or IO error.
@@ -485,12 +803,12 @@ function fail(msg) {
   process.exit(2);
 }
 var ALLOWED_FLAGS = {
-  diff: { bool: ["--md"], value: ["--html", "--fail-on"] },
-  inspect: { bool: [], value: [] },
+  diff: { bool: ["--md", "--json"], value: ["--html", "--fail-on", "--write-tools"] },
+  inspect: { bool: ["--json"], value: [] },
   verify: { bool: [], value: [] },
   accept: { bool: [], value: [] },
   migrate: { bool: [], value: [] },
-  matrix: { bool: ["--json"], value: ["--fail-on"] }
+  matrix: { bool: ["--json"], value: ["--fail-on", "--html"] }
 };
 function sameFile(a, b) {
   const ra = existsSync(a) ? realpathSync(a) : resolve(a);
@@ -534,54 +852,74 @@ function main(argv) {
     }
     return v;
   };
+  const arity = (n, usage) => {
+    if (positional.length !== n) fail(`usage: ${usage}`);
+  };
+  const writeTools = () => {
+    const v = flag("--write-tools");
+    if (v === void 0) return void 0;
+    const tools = v.split(",").map((t) => t.trim()).filter(Boolean);
+    if (tools.length === 0) fail("--write-tools needs at least one tool name");
+    return tools;
+  };
   if (!cmd || cmd === "--help" || cmd === "-h") {
     console.log(HELP);
     return;
   }
   try {
     if (cmd === "diff") {
+      arity(2, "forkpoint diff <baseline.jsonl> <candidate.jsonl>");
       const [aPath, bPath] = positional;
-      if (!aPath || !bPath) fail("usage: forkpoint diff <baseline.jsonl> <candidate.jsonl>");
       const failOn = failOnChecked("fatal");
       const a = readTrace(aPath), b = readTrace(bPath);
-      const diff = diffTraces(a, b);
+      const wt = writeTools();
+      const diff = diffTraces(a, b, wt ? { writeTools: wt } : {});
       const htmlOut = flag("--html");
       if (htmlOut && (sameFile(htmlOut, aPath) || sameFile(htmlOut, bPath))) {
         fail("--html output must not overwrite an input trace");
       }
-      if (htmlOut) writeFileSync2(htmlOut, diffHtml(diff, a, b));
-      if (flags.has("--md") || !htmlOut) process.stdout.write(diffMarkdown(diff, aPath, bPath));
+      if (htmlOut) writeFileSync2(htmlOut, diffHtml(diff, a, b, { baselineLabel: aPath, candidateLabel: bPath }));
+      if (flags.has("--json")) console.log(JSON.stringify(diffReport(diff, a, b), null, 2));
+      else if (flags.has("--md") || !htmlOut) process.stdout.write(diffMarkdown(diff, aPath, bPath));
       if (htmlOut) console.error(`HTML report written to ${htmlOut}`);
       const bad = failOn === "never" ? false : failOn === "warn" ? diff.verdict !== "identical" : diff.verdict === "fatal-drift";
       process.exit(bad ? 1 : 0);
     } else if (cmd === "inspect") {
+      arity(1, "forkpoint inspect <trace.jsonl>");
       const [path] = positional;
-      if (!path) fail("usage: forkpoint inspect <trace.jsonl>");
       const trace = readTrace(path);
+      if (flags.has("--json")) {
+        console.log(JSON.stringify(inspectTrace(trace), null, 2));
+        return;
+      }
       console.log(`trace ${trace.header.traceId} \xB7 schema v${trace.header.schemaVersion} \xB7 ${trace.events.length} events \xB7 created ${trace.header.createdAt}`);
       if (trace.header.toolSchemasHash) console.log(`toolSchemasHash ${trace.header.toolSchemasHash.slice(0, 12)}\u2026`);
       for (const e of trace.events) {
         console.log(`#${e.seq} ${e.kind}${e.tool ? `:${e.tool}` : e.model ? `:${e.model}` : ""} ${e.status}${e.replayed ? " (replayed)" : ""} ${e.durationMs}ms key=${e.matchKey.slice(0, 8)} occ=${e.occurrence}${e.callId ? ` call=${e.parentId ? `${e.parentId}/` : ""}${e.callId}#${e.attempt ?? 0}` : ""}${e.parallelGroupId ? ` \u2225${e.parallelGroupId}` : ""}`);
       }
     } else if (cmd === "verify") {
+      arity(1, "forkpoint verify <trace.jsonl>");
       const [path] = positional;
-      if (!path) fail("usage: forkpoint verify <trace.jsonl>");
-      const found = scanSecrets(readFileSync2(path, "utf8"));
-      if (found.length) {
-        console.error(`\u2717 ${found.length} possible un-redacted secret(s) in ${path}: ${found.join(", ")}`);
+      const result = verifyTraceText(readFileSync2(path, "utf8"));
+      if (!result.ok) {
+        const parts = [
+          ...result.secretShapes.map((x) => `secret-shaped value ${x}`),
+          ...result.secretKeys.map((x) => `un-redacted secret key at ${x}`)
+        ];
+        console.error(`\u2717 ${parts.length} possible un-redacted secret(s) in ${path}: ${parts.join(", ")}`);
         process.exit(1);
       }
       console.log(`\u2713 no un-redacted secrets found in ${path}`);
     } else if (cmd === "accept") {
+      arity(2, "forkpoint accept <candidate.jsonl> <baseline.jsonl>");
       const [candidate, baseline] = positional;
-      if (!candidate || !baseline) fail("usage: forkpoint accept <candidate.jsonl> <baseline.jsonl>");
       if (sameFile(candidate, baseline)) fail("accept: candidate and baseline are the same file");
       readTrace(candidate);
       copyFileSync(candidate, baseline);
       console.log(`baseline updated: ${baseline} \u2190 ${candidate} (review the diff before committing)`);
     } else if (cmd === "migrate") {
+      if (positional.length < 1 || positional.length > 2) fail("usage: forkpoint migrate <trace.jsonl> [out.jsonl]");
       const [path, out] = positional;
-      if (!path) fail("usage: forkpoint migrate <trace.jsonl> [out.jsonl]");
       const trace = readTrace(path);
       if (trace.header.schemaVersion === 2) {
         console.log(`${path} is already schema v2`);
@@ -605,8 +943,14 @@ function main(argv) {
         return { label: spec2.slice(0, eq), trace: readTrace(spec2.slice(eq + 1)) };
       });
       const rows = matrixReport(baseline, candidates);
+      const matrixHtmlOut = flag("--html");
+      if (matrixHtmlOut) {
+        if (sameFile(matrixHtmlOut, basePath)) fail("--html output must not overwrite the baseline trace");
+        writeFileSync2(matrixHtmlOut, matrixHtml(rows, basePath));
+        console.error(`HTML report written to ${matrixHtmlOut}`);
+      }
       if (flags.has("--json")) console.log(JSON.stringify(rows, null, 2));
-      else process.stdout.write(matrixMarkdown(rows, basePath));
+      else if (!matrixHtmlOut) process.stdout.write(matrixMarkdown(rows, basePath));
       const bad = failOn === "warn" ? rows.some((r) => r.verdict !== "identical") : failOn === "fatal" ? rows.some((r) => r.verdict === "fatal-drift") : false;
       process.exit(bad ? 1 : 0);
     } else {

@@ -2,6 +2,26 @@
 
 ## 0.4.0 — unreleased (Roadmap Phase 6 hardening)
 
+- Programmatic completeness: `inspectTrace`, `verifyTrace` /
+  `verifyTraceText`, `diffReport`, `matrixHtml`, `scanSecretKeys`
+  exported; CLI gains `diff --json|--write-tools`, `inspect --json`,
+  `matrix --html`. Adapters `recorder.wrapTool` / `wrapLlm` for
+  non-MCP tools; experimental `interceptors` observers (redacted
+  copies, cannot veto/transform/break the agent).
+- HTML report rebuilt: self-contained interactive report (search,
+  status/severity filters, hide-same, collapse downstream cascade,
+  expandable re-redacted details, light/dark + toggle, keyboard
+  navigation, mobile/print styles, CSP `default-src 'none'`, no
+  external assets). `scripts/demo-report.mjs` regenerates it from the
+  committed fixtures and asserts the contract.
+- Stability fixes: `canonical` no longer collides `NaN`/`±Infinity`/
+  `-0`/`Date`/`BigInt` with `null`/`0`/`{}` and rejects Map/Set/class
+  instances instead of fingerprinting them as `{}`; `parseTrace`
+  rejects duplicate seq/startSeq/occurrence/call-identity as corrupt;
+  `verify` now also catches secret-named keys with unrecognizable
+  values (`{"apiKey":"hunter2…"}`); CLI positional arity is exact
+  (extra paths exit 2 instead of being silently ignored).
+
 - Security fuzz pass (multi-AI review: DeepSeek generated 64 attack
   cases, curated to the realistic ones): redaction now covers
   secret-named keys' whole subtrees (any type), header `{name,value}`

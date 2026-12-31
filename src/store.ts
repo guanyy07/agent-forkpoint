@@ -73,7 +73,7 @@ export function parseTrace(text: string, opts: ParseTraceOptions = {}): Trace {
     const bad = (): never => { throw new Error(`invalid event at line ${l.lineNo}`); };
     if (!isPlainObject(raw)) bad();
     const e = raw as unknown as TraceEvent;
-    if (e.type !== "event" || typeof e.matchKey !== "string" || e.matchKey.length > 4096 ||
+    if (e.type !== "event" || typeof e.matchKey !== "string" || e.matchKey.length === 0 || e.matchKey.length > 4096 ||
         !nonNegInt(e.seq) ||
         (e.startSeq !== undefined && !nonNegInt(e.startSeq)) ||
         (e.endSeq !== undefined && !nonNegInt(e.endSeq)) ||
@@ -92,6 +92,35 @@ export function parseTrace(text: string, opts: ParseTraceOptions = {}): Trace {
     }
     return e;
   });
+  // Uniqueness invariants the recorder guarantees and replay relies on.
+  // A hand-edited or corrupted cassette violating them would otherwise
+  // replay ambiguously (two events claiming one seq / one occurrence /
+  // one identity — whichever the index kept last wins, silently).
+  const seenSeq = new Set<number>();
+  const seenStart = new Set<number>();
+  const seenOccurrence = new Set<string>();
+  const seenIdentity = new Set<string>();
+  for (const e of events) {
+    if (seenSeq.has(e.seq)) throw new Error(`duplicate seq ${e.seq} in trace (corrupt cassette)`);
+    seenSeq.add(e.seq);
+    if (e.startSeq !== undefined) {
+      if (seenStart.has(e.startSeq)) throw new Error(`duplicate startSeq ${e.startSeq} in trace (corrupt cassette)`);
+      seenStart.add(e.startSeq);
+    }
+    if (e.callId !== undefined) {
+      const k = `${e.parentId ?? ""}\0${e.callId}\0${e.attempt ?? 0}`;
+      if (seenIdentity.has(k)) {
+        throw new Error(`duplicate call identity (parentId=${e.parentId ?? "-"}, callId=${e.callId}, attempt=${e.attempt ?? 0}) in trace (corrupt cassette)`);
+      }
+      seenIdentity.add(k);
+    } else {
+      const k = `${e.matchKey}\0${e.occurrence}`;
+      if (seenOccurrence.has(k)) {
+        throw new Error(`duplicate matchKey+occurrence (${e.matchKey.slice(0, 8)}… #${e.occurrence}) in trace (corrupt cassette)`);
+      }
+      seenOccurrence.add(k);
+    }
+  }
   return { header, events };
 }
 

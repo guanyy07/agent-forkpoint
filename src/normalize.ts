@@ -12,8 +12,30 @@ export function canonical(value: unknown): string {
   return canonicalInner(value, 0, new Set());
 }
 function canonicalInner(value: unknown, depth: number, seen: Set<object>): string {
+  // Non-JSON numbers must not collide with null/0 in fingerprints or
+  // diffs: JSON.stringify maps NaN/Infinity to "null" and -0 to "0",
+  // which would make {x:NaN} and {x:null} the same recorded call.
+  if (typeof value === "number") {
+    if (Number.isNaN(value)) return '"#NaN"';
+    if (value === Infinity) return '"#Infinity"';
+    if (value === -Infinity) return '"#-Infinity"';
+    if (Object.is(value, -0)) return '"#-0"';
+    return JSON.stringify(value);
+  }
+  if (typeof value === "bigint") return `"#bigint:${value.toString()}"`;
   if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
   guardDepth(depth);
+  if (value instanceof Date) return JSON.stringify(`#date:${value.toISOString()}`);
+  // Map/Set/class instances have no enumerable own keys to speak of and
+  // would canonicalize to "{}" — colliding with a real empty object and
+  // silently matching the wrong cassette entry. Fail loudly instead;
+  // callers should pass JSON-shaped data (what cassettes can store).
+  const proto = Object.getPrototypeOf(value) as unknown;
+  if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) {
+    throw new Error(
+      `canonical: ${(value as object).constructor?.name ?? "non-plain object"} is not JSON-shaped; ` +
+      "convert it to plain data before recording");
+  }
   if (seen.has(value)) throw new Error("circular structure cannot be canonicalized");
   seen.add(value);
   try {
@@ -91,6 +113,7 @@ function redactInner(value: unknown, depth: number, seen: Set<object>): unknown 
           : placeholder(m));
   }
   if (value === null || typeof value !== "object") return value;
+  if (value instanceof Date) return value;
   guardDepth(depth);
   if (seen.has(value)) throw new Error("circular structure cannot be redacted");
   seen.add(value);
@@ -119,7 +142,7 @@ export function stripNoise(value: unknown, ignorePaths: string[] = [], path = ""
   return stripInner(value, new Set(ignorePaths), path, 0, new Set());
 }
 function stripInner(value: unknown, ignore: Set<string>, path: string, depth: number, seen: Set<object>): unknown {
-  if (value === null || typeof value !== "object") return value;
+  if (value === null || typeof value !== "object" || value instanceof Date) return value;
   guardDepth(depth);
   if (seen.has(value)) throw new Error("circular structure cannot be stripped");
   seen.add(value);
@@ -235,4 +258,44 @@ export function scanSecrets(text: string): string[] {
   return [...haystack.matchAll(SECRET_SCAN)]
     .filter((m) => !m[0].includes("[REDACTED:"))
     .map((m) => `${m[0].slice(0, 6)}…(${m[0].length} chars)`);
+}
+
+const PLACEHOLDER = /^\[REDACTED:[0-9a-f]{8}\]$/;
+
+/**
+ * Find secret-named keys whose value is not a redaction placeholder.
+ * `scanSecrets` only sees secret-*shaped* values (sk-…, Bearer …); a
+ * cassette carrying {"apiKey":"hunter2hunter2"} has no recognizable
+ * shape yet is exactly what `verify` exists to catch before commit.
+ * Returns dotted paths (never the values). Placeholder values, nulls
+ * and empty strings are clean; header {name:"Authorization",value:…}
+ * structures are checked via their sibling name, mirroring redactValue.
+ */
+export function scanSecretKeys(value: unknown): string[] {
+  const out: string[] = [];
+  const walk = (v: unknown, path: string, depth: number, seen: Set<object>): void => {
+    if (v === null || typeof v !== "object" || depth > MAX_DEPTH || seen.has(v)) return;
+    seen.add(v);
+    try {
+      if (Array.isArray(v)) {
+        v.forEach((x, i) => walk(x, `${path}.${i}`, depth + 1, seen));
+        return;
+      }
+      const entries = Object.entries(v as Record<string, unknown>);
+      const nameVal = entries.find(([k]) => k === "name" || k === "key")?.[1];
+      const siblingSecret = typeof nameVal === "string" && SECRET_KEY.test(nameVal.trim());
+      for (const [k, val] of entries) {
+        const p = path ? `${path}.${k}` : k;
+        const secretKey = SECRET_KEY.test(k) || (siblingSecret && k === "value");
+        if (secretKey && val !== null && val !== undefined && val !== "" &&
+            !(typeof val === "string" && PLACEHOLDER.test(val))) {
+          out.push(p);
+          continue; // whole subtree is the finding; don't descend into it
+        }
+        walk(val, p, depth + 1, seen);
+      }
+    } finally { seen.delete(v); }
+  };
+  walk(value, "", 0, new Set());
+  return out;
 }

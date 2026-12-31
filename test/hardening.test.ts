@@ -139,7 +139,10 @@ test("diffMarkdown/Html: cassette-controlled text cannot inject", () => {
   assert.ok(!md.includes("\n## Injected"), md);
   assert.ok(!md.includes("[click](https://evil.example)"), md);
   const html = diffHtml(diffTraces(a, b), a, b);
-  assert.ok(!html.includes("<script"), html);
+  // The report ships one static filter script; cassette text must never
+  // reach it unescaped (see report-api.test.ts for the full contract).
+  assert.ok(!html.includes("<script>alert"), html);
+  assert.ok(!html.slice(html.indexOf("<script>")).includes("Injected"), html);
   const a2 = trace([ev({ tool: "<script>alert(1)</script>", request: { x: 1 } })]);
   const b2 = trace([ev({ tool: "<script>alert(1)</script>", request: { x: 2 } })]);
   assert.ok(!diffHtml(diffTraces(a2, b2), a2, b2).includes("<script>alert"));
@@ -186,7 +189,7 @@ test("cli: typo flags and bad enums exit 2, never silently pass", () => {
     ["diff", "a.jsonl", "b.jsonl", "--fail-on", "foo"],
     ["diff", "a.jsonl", "b.jsonl", "--html"],
     ["matrix", "a.jsonl", "x=b.jsonl", "--fail-on", "foo"],
-    ["inspect", "a.jsonl", "--json"],
+    ["inspect", "a.jsonl", "--bogus"],
   ]) {
     assert.throws(
       () => execFileSync(process.execPath, [cli, ...args], { stdio: "pipe" }),

@@ -1,6 +1,6 @@
 // Performance bench: roadmap gate is 10k-event diff < 1s.
 // Run: npm run bench
-import { diffTraces, parseTrace, serializeTrace } from "../dist/src/index.js";
+import { diffHtml, diffTraces, inspectTrace, parseTrace, serializeTrace } from "../dist/src/index.js";
 
 const ev = (i, tool = `tool${i % 20}`) => ({
   type: "event", seq: i, kind: "mcp", tool, matchKey: `k${i}`, occurrence: 0,
@@ -35,4 +35,7 @@ bench("diff last-step drift 10k", () => diffTraces(a10, drift));
 bench("diff rewritten 20k (greedy fallback)", () => diffTraces(a20, rewritten));
 bench("parseTrace 10k events", () => parseTrace(text10));
 bench("serializeTrace 10k events", () => serializeTrace(a10));
+bench("inspectTrace 10k", () => inspectTrace(a10));
+bench("diffHtml 1k rows", () => diffHtml(diffTraces(trace(1000), trace(1000)), trace(1000), trace(1000)));
+console.log(`env: node ${process.version} ${process.platform}/${process.arch}`);
 console.log(`cassette size 10k events: ${(text10.length / 1024).toFixed(0)} KiB`);

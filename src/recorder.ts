@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { canonical, differingPaths, fingerprint, prepare, aggregateSSE, redactValue, sha256 } from "./normalize.js";
-import type { CallOptions, EventKind, Mode, RecorderOptions, Trace, TraceEvent, TraceHeader } from "./types.js";
+import type { CallOptions, EventKind, Mode, RecorderInterceptor, RecorderOptions, Trace, TraceEvent, TraceHeader } from "./types.js";
 
 export class ReplayMissError extends Error {
   readonly kind: EventKind;
@@ -76,6 +76,7 @@ export class FlightRecorder {
   private identityInFlight = new Set<string>();
   private als = new AsyncLocalStorage<ScopeContext>();
   private pendingStreams = new Set<{ done: Promise<void>; cancel: () => void }>();
+  private warnedInterceptors = new Set<RecorderInterceptor>();
 
   constructor(opts: RecorderOptions) {
     this.mode = opts.mode;
@@ -266,8 +267,23 @@ export class FlightRecorder {
     return recorded;
   }
 
+  private emit(event: TraceEvent): void {
+    for (const interceptor of this.opts.interceptors ?? []) {
+      try {
+        let copy: TraceEvent;
+        try { copy = structuredClone(event); } catch { copy = { ...event }; }
+        interceptor.onEvent?.(copy);
+      } catch (err) {
+        if (!this.warnedInterceptors.has(interceptor)) {
+          this.warnedInterceptors.add(interceptor);
+          console.warn(`[forkpoint] interceptor${interceptor.name ? ` "${interceptor.name}"` : ""} threw and was ignored: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+  }
+
   private pushReplay(ctx: CallContext, recorded: TraceEvent): void {
-    this.events.push({
+    const event: TraceEvent = {
       type: "event", seq: ctx.startSeq, startSeq: ctx.startSeq, endSeq: this.nextEndSeq++,
       kind: ctx.kind,
       ...(ctx.label.tool ? { tool: ctx.label.tool } : {}),
@@ -276,13 +292,15 @@ export class FlightRecorder {
       request: ctx.prepared, response: recorded.response,
       status: recorded.status, durationMs: 0, replayed: true,
       ...(recorded.usage ? { usage: recorded.usage } : {}),
-    });
+    };
+    this.events.push(event);
+    this.emit(event);
     this.endImplicit(ctx);
   }
 
   private pushLive(ctx: CallContext, response: unknown, status: TraceEvent["status"]): void {
     const prepared = prepare(response, this.opts);
-    this.events.push({
+    const event: TraceEvent = {
       type: "event", seq: ctx.startSeq, startSeq: ctx.startSeq, endSeq: this.nextEndSeq++,
       kind: ctx.kind,
       ...(ctx.label.tool ? { tool: ctx.label.tool } : {}),
@@ -291,7 +309,9 @@ export class FlightRecorder {
       request: ctx.prepared, response: prepared,
       status, durationMs: Date.now() - ctx.started,
       ...(status === "ok" ? usageOf(prepared) : {}),
-    });
+    };
+    this.events.push(event);
+    this.emit(event);
   }
 
   private async dispatch<T>(
@@ -512,6 +532,33 @@ export class FlightRecorder {
   tool<T>(name: string, args: unknown, live: () => Promise<T>, opts: CallOptions = {}): Promise<T> {
     return this.dispatch("mcp", { tool: name }, args, live, this.mcpLive(),
       (r) => r as T, (v) => v, opts);
+  }
+
+  /**
+   * Adapter: wrap a plain async tool function so every call is
+   * recorded/frozen under `name` — for tools that are not MCP clients
+   * (local functions, REST helpers, DB queries). Arguments are recorded
+   * as-is (single arg) or as an array (multiple args); in replay modes
+   * the function is never invoked on a miss (fail-closed, as tool()).
+   */
+  wrapTool<A extends unknown[], T>(
+    name: string,
+    fn: (...args: A) => Promise<T>,
+    opts: CallOptions = {},
+  ): (...args: A) => Promise<T> {
+    return (...args: A) =>
+      this.tool(name, args.length <= 1 ? (args[0] ?? {}) : args, () => fn(...args), opts);
+  }
+
+  /**
+   * Adapter: wrap a plain async LLM function whose first argument is
+   * the request object (recorded/fingerprinted like llm()).
+   */
+  wrapLlm<A extends [unknown, ...unknown[]], T>(
+    fn: (...args: A) => Promise<T>,
+    opts: CallOptions = {},
+  ): (...args: A) => Promise<T> {
+    return (...args: A) => this.llm(args[0], () => fn(...args), opts);
   }
 
   /** Hash + record the MCP tool schema set so silent schema drift is visible. */

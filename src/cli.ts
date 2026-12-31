@@ -1,20 +1,21 @@
 #!/usr/bin/env node
 import { copyFileSync, readFileSync, writeFileSync, realpathSync, existsSync, renameSync } from "node:fs";
 import { resolve } from "node:path";
-import { diffHtml, diffMarkdown, diffTraces } from "./diff.js";
-import { scanSecrets } from "./normalize.js";
+import { diffHtml, diffMarkdown, diffReport, diffTraces } from "./diff.js";
+import { inspectTrace, verifyTraceText } from "./inspect.js";
 import { migrateTrace, readTrace, serializeTrace } from "./store.js";
-import { matrixMarkdown, matrixReport } from "./matrix.js";
+import { matrixHtml, matrixMarkdown, matrixReport } from "./matrix.js";
 
 const HELP = `forkpoint — Agent Flight Recorder
 
 Usage:
-  forkpoint diff <baseline.jsonl> <candidate.jsonl> [--md] [--html <out.html>] [--fail-on fatal|warn|never]
-  forkpoint inspect <trace.jsonl>
+  forkpoint diff <baseline.jsonl> <candidate.jsonl> [--md] [--json] [--html <out.html>]
+                 [--fail-on fatal|warn|never] [--write-tools tool1,tool2]
+  forkpoint inspect <trace.jsonl> [--json]
   forkpoint verify <trace.jsonl>          Scan for un-redacted secrets (pre-commit)
   forkpoint accept <candidate.jsonl> <baseline.jsonl>   Promote candidate to baseline
   forkpoint migrate <trace.jsonl> [out.jsonl]   Upgrade a v1 cassette to schema v2 (default: in place)
-  forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--fail-on never|warn|fatal]
+  forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--html <out.html>] [--fail-on never|warn|fatal]
                                                 Multi-variant verdict table (warn-only unless --fail-on)
 
 Exit codes: 0 = identical / ok, 1 = drift at/above --fail-on (default: fatal), 2 = usage or IO error.
@@ -26,12 +27,12 @@ function fail(msg: string): never {
 }
 
 const ALLOWED_FLAGS: Record<string, { bool: string[]; value: string[] }> = {
-  diff: { bool: ["--md"], value: ["--html", "--fail-on"] },
-  inspect: { bool: [], value: [] },
+  diff: { bool: ["--md", "--json"], value: ["--html", "--fail-on", "--write-tools"] },
+  inspect: { bool: ["--json"], value: [] },
   verify: { bool: [], value: [] },
   accept: { bool: [], value: [] },
   migrate: { bool: [], value: [] },
-  matrix: { bool: ["--json"], value: ["--fail-on"] },
+  matrix: { bool: ["--json"], value: ["--fail-on", "--html"] },
 };
 
 function sameFile(a: string, b: string): boolean {
@@ -76,30 +77,46 @@ function main(argv: string[]): void {
     return v;
   };
 
+  // Exact positional arity: a stray extra path (inspect a.jsonl b.jsonl)
+  // used to be silently ignored, so CI could gate on the wrong file.
+  const arity = (n: number, usage: string): void => {
+    if (positional.length !== n) fail(`usage: ${usage}`);
+  };
+  const writeTools = (): string[] | undefined => {
+    const v = flag("--write-tools");
+    if (v === undefined) return undefined;
+    const tools = v.split(",").map((t) => t.trim()).filter(Boolean);
+    if (tools.length === 0) fail("--write-tools needs at least one tool name");
+    return tools;
+  };
+
   if (!cmd || cmd === "--help" || cmd === "-h") { console.log(HELP); return; }
 
   try {
     if (cmd === "diff") {
-      const [aPath, bPath] = positional;
-      if (!aPath || !bPath) fail("usage: forkpoint diff <baseline.jsonl> <candidate.jsonl>");
+      arity(2, "forkpoint diff <baseline.jsonl> <candidate.jsonl>");
+      const [aPath, bPath] = positional as [string, string];
       const failOn = failOnChecked("fatal");
       const a = readTrace(aPath), b = readTrace(bPath);
-      const diff = diffTraces(a, b);
+      const wt = writeTools();
+      const diff = diffTraces(a, b, wt ? { writeTools: wt } : {});
       const htmlOut = flag("--html");
       if (htmlOut && (sameFile(htmlOut, aPath) || sameFile(htmlOut, bPath))) {
         fail("--html output must not overwrite an input trace");
       }
-      if (htmlOut) writeFileSync(htmlOut, diffHtml(diff, a, b));
-      if (flags.has("--md") || !htmlOut) process.stdout.write(diffMarkdown(diff, aPath, bPath));
+      if (htmlOut) writeFileSync(htmlOut, diffHtml(diff, a, b, { baselineLabel: aPath, candidateLabel: bPath }));
+      if (flags.has("--json")) console.log(JSON.stringify(diffReport(diff, a, b), null, 2));
+      else if (flags.has("--md") || !htmlOut) process.stdout.write(diffMarkdown(diff, aPath, bPath));
       if (htmlOut) console.error(`HTML report written to ${htmlOut}`);
       const bad = failOn === "never" ? false
         : failOn === "warn" ? diff.verdict !== "identical"
         : diff.verdict === "fatal-drift";
       process.exit(bad ? 1 : 0);
     } else if (cmd === "inspect") {
-      const [path] = positional;
-      if (!path) fail("usage: forkpoint inspect <trace.jsonl>");
+      arity(1, "forkpoint inspect <trace.jsonl>");
+      const [path] = positional as [string];
       const trace = readTrace(path);
+      if (flags.has("--json")) { console.log(JSON.stringify(inspectTrace(trace), null, 2)); return; }
       console.log(`trace ${trace.header.traceId} · schema v${trace.header.schemaVersion} · ${trace.events.length} events · created ${trace.header.createdAt}`);
       if (trace.header.toolSchemasHash) console.log(`toolSchemasHash ${trace.header.toolSchemasHash.slice(0, 12)}…`);
       for (const e of trace.events) {
@@ -109,24 +126,28 @@ function main(argv: string[]): void {
           `${e.parallelGroupId ? ` ∥${e.parallelGroupId}` : ""}`);
       }
     } else if (cmd === "verify") {
-      const [path] = positional;
-      if (!path) fail("usage: forkpoint verify <trace.jsonl>");
-      const found = scanSecrets(readFileSync(path, "utf8"));
-      if (found.length) {
-        console.error(`✗ ${found.length} possible un-redacted secret(s) in ${path}: ${found.join(", ")}`);
+      arity(1, "forkpoint verify <trace.jsonl>");
+      const [path] = positional as [string];
+      const result = verifyTraceText(readFileSync(path, "utf8"));
+      if (!result.ok) {
+        const parts = [
+          ...result.secretShapes.map((x) => `secret-shaped value ${x}`),
+          ...result.secretKeys.map((x) => `un-redacted secret key at ${x}`),
+        ];
+        console.error(`✗ ${parts.length} possible un-redacted secret(s) in ${path}: ${parts.join(", ")}`);
         process.exit(1);
       }
       console.log(`✓ no un-redacted secrets found in ${path}`);
     } else if (cmd === "accept") {
-      const [candidate, baseline] = positional;
-      if (!candidate || !baseline) fail("usage: forkpoint accept <candidate.jsonl> <baseline.jsonl>");
+      arity(2, "forkpoint accept <candidate.jsonl> <baseline.jsonl>");
+      const [candidate, baseline] = positional as [string, string];
       if (sameFile(candidate, baseline)) fail("accept: candidate and baseline are the same file");
       readTrace(candidate); // validate before promoting
       copyFileSync(candidate, baseline);
       console.log(`baseline updated: ${baseline} ← ${candidate} (review the diff before committing)`);
     } else if (cmd === "migrate") {
-      const [path, out] = positional;
-      if (!path) fail("usage: forkpoint migrate <trace.jsonl> [out.jsonl]");
+      if (positional.length < 1 || positional.length > 2) fail("usage: forkpoint migrate <trace.jsonl> [out.jsonl]");
+      const [path, out] = positional as [string, string?];
       const trace = readTrace(path);
       if (trace.header.schemaVersion === 2) { console.log(`${path} is already schema v2`); return; }
       const target = out ?? path;
@@ -147,8 +168,14 @@ function main(argv: string[]): void {
         return { label: spec.slice(0, eq), trace: readTrace(spec.slice(eq + 1)) };
       });
       const rows = matrixReport(baseline, candidates);
+      const matrixHtmlOut = flag("--html");
+      if (matrixHtmlOut) {
+        if (sameFile(matrixHtmlOut, basePath)) fail("--html output must not overwrite the baseline trace");
+        writeFileSync(matrixHtmlOut, matrixHtml(rows, basePath));
+        console.error(`HTML report written to ${matrixHtmlOut}`);
+      }
       if (flags.has("--json")) console.log(JSON.stringify(rows, null, 2));
-      else process.stdout.write(matrixMarkdown(rows, basePath));
+      else if (!matrixHtmlOut) process.stdout.write(matrixMarkdown(rows, basePath));
       const bad = failOn === "warn" ? rows.some((r) => r.verdict !== "identical")
         : failOn === "fatal" ? rows.some((r) => r.verdict === "fatal-drift")
         : false;
