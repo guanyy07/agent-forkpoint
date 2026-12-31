@@ -62,7 +62,12 @@ export function sha256(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
-const SECRET_KEY = /^(authorization|proxy-authorization|api[-_]?key|apikey|x-api-key|x-auth-token|token|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|password|passwd|secret|client[-_]?secret|aws[-_]?secret[-_]?access[-_]?key|private[-_]?key|cookie|set-cookie|session|session[-_]?id|credential|credentials|auth)$/i;
+const SECRET_KEY = /^(authorization|proxy-authorization|api[-_]?key|apikey|x-api-key|x-goog-api-key|ocp-apim-subscription-key|subscription[-_]?key|x-auth-token|token|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|password|passwd|secret|client[-_]?secret|aws[-_]?secret[-_]?access[-_]?key|private[-_]?key|cookie|set-cookie|session|session[-_]?id|credential|credentials|auth)$/i;
+/** Vendor-prefixed variants (openai-api-key, x-custom-auth-token, …). */
+const SECRET_KEY_SUFFIX = /(^|[-_])(api[-_]?key|auth[-_]?token|access[-_]?token|refresh[-_]?token)$/i;
+function isSecretKey(k: string): boolean {
+  return SECRET_KEY.test(k) || SECRET_KEY_SUFFIX.test(k);
+}
 // Value patterns shared by redaction (aggressive, >=8) and scanning.
 // Covers: Bearer/Basic, OpenAI-style sk-, GitHub (classic + fine-grained),
 // AWS access keys, Google API keys, Slack, GitLab, npm, PyPI, JWTs,
@@ -78,6 +83,9 @@ const SECRET_VALUE = new RegExp([
   String.raw`xox[baprs]-[A-Za-z0-9\-]{8,}`,
   String.raw`npm_[A-Za-z0-9]{8,}`,
   String.raw`pypi-[A-Za-z0-9_\-]{8,}`,
+  String.raw`(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}`,
+  String.raw`whsec_[A-Za-z0-9]{8,}`,
+  String.raw`ya29\.[A-Za-z0-9_\-]{8,}`,
   String.raw`eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}`,
   String.raw`-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----`,
   String.raw`([a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:)[^\s/@]+@`,
@@ -124,9 +132,9 @@ function redactInner(value: unknown, depth: number, seen: Set<object>): unknown 
     // Header-style {name:"Authorization", value:"..."}: the value is secret
     // because of its sibling, not its own key name.
     const nameVal = entries.find(([k]) => k === "name" || k === "key")?.[1];
-    const siblingSecret = typeof nameVal === "string" && SECRET_KEY.test(nameVal.trim());
+    const siblingSecret = typeof nameVal === "string" && isSecretKey(nameVal.trim());
     for (const [k, v] of entries) {
-      const secret = (SECRET_KEY.test(k) || (siblingSecret && k === "value")) && v !== null && v !== undefined;
+      const secret = (isSecretKey(k) || (siblingSecret && k === "value")) && v !== null && v !== undefined;
       setOwn(out, k, secret
         ? placeholder(typeof v === "string" ? v : canonical(v))
         : redactInner(v, depth + 1, seen));
@@ -187,11 +195,26 @@ export function differingPaths(a: unknown, b: unknown, path = "", depth = 0): st
   return out.slice(0, 12);
 }
 
+export interface SseToolCall {
+  name?: string;
+  /** Concatenated argument fragments (JSON text, possibly incomplete on abort). */
+  arguments: string;
+}
+
 export interface SseAggregate {
   content: string;
   chunks: number;
   /** Anthropic input_json_delta fragments, kept out of `content`. */
   toolInputJson?: string;
+  /**
+   * Streamed tool calls in first-appearance order: OpenAI
+   * `delta.tool_calls` (grouped by `index`, argument fragments
+   * concatenated) and Anthropic `tool_use` blocks (`content_block_start`
+   * name + `input_json_delta` fragments). Provider call ids are
+   * deliberately dropped — they are random per run and would turn every
+   * diff into false-positive drift; name + arguments are the semantics.
+   */
+  toolCalls?: SseToolCall[];
   finishReason?: string;
   usage?: Record<string, number>;
   /** Inline SSE error event (HTTP 200, then `event: error`). */
@@ -206,6 +229,13 @@ export function aggregateSSE(text: string): SseAggregate {
   let finishReason: string | undefined;
   let usage: Record<string, number> | undefined;
   let error: string | undefined;
+  const toolCalls: SseToolCall[] = [];
+  const byIndex = new Map<string, SseToolCall>();
+  const toolSlot = (key: string): SseToolCall => {
+    let slot = byIndex.get(key);
+    if (!slot) { slot = { arguments: "" }; byIndex.set(key, slot); toolCalls.push(slot); }
+    return slot;
+  };
   for (const line of text.split(/\r?\n/)) {
     if (!line.startsWith("data:")) continue;
     const data = line.slice(5).trim();
@@ -218,9 +248,41 @@ export function aggregateSSE(text: string): SseAggregate {
       if (typeof delta?.["content"] === "string") content += delta["content"];
       const fr = choices?.[0]?.["finish_reason"];
       if (typeof fr === "string") finishReason = fr;
+      // OpenAI streamed tool calls: fragments arrive per `index`, often
+      // interleaved across parallel calls; name may arrive after args.
+      const deltaTools = delta?.["tool_calls"] as Array<Record<string, unknown>> | undefined;
+      if (Array.isArray(deltaTools)) {
+        for (const tc of deltaTools) {
+          if (tc === null || typeof tc !== "object") continue;
+          const slot = toolSlot(`oai:${typeof tc["index"] === "number" ? tc["index"] : toolCalls.length}`);
+          const fn = tc["function"] as Record<string, unknown> | undefined;
+          if (typeof fn?.["name"] === "string" && fn["name"]) slot.name = fn["name"];
+          if (typeof fn?.["arguments"] === "string") slot.arguments += fn["arguments"];
+        }
+      }
+      // Legacy OpenAI function_call delta (pre-tool_calls shape).
+      const legacyFn = delta?.["function_call"] as Record<string, unknown> | undefined;
+      if (legacyFn && typeof legacyFn === "object") {
+        const slot = toolSlot("oai:legacy");
+        if (typeof legacyFn["name"] === "string" && legacyFn["name"]) slot.name = legacyFn["name"];
+        if (typeof legacyFn["arguments"] === "string") slot.arguments += legacyFn["arguments"];
+      }
+      // Anthropic: tool_use block start carries the name, input_json_delta
+      // fragments (keyed by content-block index) carry the arguments.
+      if (j["type"] === "content_block_start") {
+        const block = j["content_block"] as Record<string, unknown> | undefined;
+        if (block?.["type"] === "tool_use") {
+          const slot = toolSlot(`ant:${typeof j["index"] === "number" ? j["index"] : toolCalls.length}`);
+          if (typeof block["name"] === "string" && block["name"]) slot.name = block["name"];
+        }
+      }
       const d = j["delta"] as Record<string, unknown> | undefined;
       if (typeof d?.["text"] === "string") content += d["text"];
-      if (typeof d?.["partial_json"] === "string") toolInputJson += d["partial_json"];
+      if (typeof d?.["partial_json"] === "string") {
+        toolInputJson += d["partial_json"];
+        toolSlot(`ant:${typeof j["index"] === "number" ? j["index"] : toolCalls.length}`)
+          .arguments += d["partial_json"];
+      }
       if (typeof d?.["stop_reason"] === "string") finishReason = d["stop_reason"];
       if (j["type"] === "error" || j["error"] !== undefined) {
         const e = j["error"] as Record<string, unknown> | string | undefined;
@@ -235,6 +297,7 @@ export function aggregateSSE(text: string): SseAggregate {
   return {
     content, chunks,
     ...(toolInputJson ? { toolInputJson } : {}),
+    ...(toolCalls.length ? { toolCalls } : {}),
     ...(finishReason ? { finishReason } : {}),
     ...(usage ? { usage } : {}),
     ...(error ? { error } : {}),
@@ -245,7 +308,10 @@ const SECRET_SCAN = new RegExp(
   SECRET_VALUE.source.replaceAll("{8,}","{16,}").replaceAll("{10,}","{20,}").replaceAll("{12,}","{16,}")
     // Slack/npm tokens are short by design; keep the redaction threshold.
     .replace(String.raw`xox[baprs]-[A-Za-z0-9\-]{16,}`, String.raw`xox[baprs]-[A-Za-z0-9\-]{8,}`)
-    .replace(String.raw`npm_[A-Za-z0-9]{16,}`, String.raw`npm_[A-Za-z0-9]{8,}`),
+    .replace(String.raw`npm_[A-Za-z0-9]{16,}`, String.raw`npm_[A-Za-z0-9]{8,}`)
+    .replace(String.raw`(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}`, String.raw`(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}`)
+    .replace(String.raw`whsec_[A-Za-z0-9]{16,}`, String.raw`whsec_[A-Za-z0-9]{8,}`)
+    .replace(String.raw`ya29\.[A-Za-z0-9_\-]{16,}`, String.raw`ya29\.[A-Za-z0-9_\-]{8,}`),
   "g");
 
 /** Scan a serialized trace for un-redacted secrets (pre-commit / verify). */
@@ -283,10 +349,10 @@ export function scanSecretKeys(value: unknown): string[] {
       }
       const entries = Object.entries(v as Record<string, unknown>);
       const nameVal = entries.find(([k]) => k === "name" || k === "key")?.[1];
-      const siblingSecret = typeof nameVal === "string" && SECRET_KEY.test(nameVal.trim());
+      const siblingSecret = typeof nameVal === "string" && isSecretKey(nameVal.trim());
       for (const [k, val] of entries) {
         const p = path ? `${path}.${k}` : k;
-        const secretKey = SECRET_KEY.test(k) || (siblingSecret && k === "value");
+        const secretKey = isSecretKey(k) || (siblingSecret && k === "value");
         if (secretKey && val !== null && val !== undefined && val !== "" &&
             !(typeof val === "string" && PLACEHOLDER.test(val))) {
           out.push(p);

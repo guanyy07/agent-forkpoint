@@ -58,7 +58,11 @@ function canonicalInner(value, depth, seen) {
 function sha256(text) {
   return createHash("sha256").update(text).digest("hex");
 }
-var SECRET_KEY = /^(authorization|proxy-authorization|api[-_]?key|apikey|x-api-key|x-auth-token|token|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|password|passwd|secret|client[-_]?secret|aws[-_]?secret[-_]?access[-_]?key|private[-_]?key|cookie|set-cookie|session|session[-_]?id|credential|credentials|auth)$/i;
+var SECRET_KEY = /^(authorization|proxy-authorization|api[-_]?key|apikey|x-api-key|x-goog-api-key|ocp-apim-subscription-key|subscription[-_]?key|x-auth-token|token|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|password|passwd|secret|client[-_]?secret|aws[-_]?secret[-_]?access[-_]?key|private[-_]?key|cookie|set-cookie|session|session[-_]?id|credential|credentials|auth)$/i;
+var SECRET_KEY_SUFFIX = /(^|[-_])(api[-_]?key|auth[-_]?token|access[-_]?token|refresh[-_]?token)$/i;
+function isSecretKey(k) {
+  return SECRET_KEY.test(k) || SECRET_KEY_SUFFIX.test(k);
+}
 var SECRET_VALUE = new RegExp([
   String.raw`([Bb][Ee][Aa][Rr][Ee][Rr]\s+|[Bb][Aa][Ss][Ii][Cc]\s+)[A-Za-z0-9._\-+/=]{8,}`,
   String.raw`sk-[A-Za-z0-9_\-]{8,}`,
@@ -70,6 +74,9 @@ var SECRET_VALUE = new RegExp([
   String.raw`xox[baprs]-[A-Za-z0-9\-]{8,}`,
   String.raw`npm_[A-Za-z0-9]{8,}`,
   String.raw`pypi-[A-Za-z0-9_\-]{8,}`,
+  String.raw`(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}`,
+  String.raw`whsec_[A-Za-z0-9]{8,}`,
+  String.raw`ya29\.[A-Za-z0-9_\-]{8,}`,
   String.raw`eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}`,
   String.raw`-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----`,
   String.raw`([a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:)[^\s/@]+@`
@@ -99,9 +106,9 @@ function redactInner(value, depth, seen) {
     const out = {};
     const entries = Object.entries(value);
     const nameVal = entries.find(([k]) => k === "name" || k === "key")?.[1];
-    const siblingSecret = typeof nameVal === "string" && SECRET_KEY.test(nameVal.trim());
+    const siblingSecret = typeof nameVal === "string" && isSecretKey(nameVal.trim());
     for (const [k, v] of entries) {
-      const secret = (SECRET_KEY.test(k) || siblingSecret && k === "value") && v !== null && v !== void 0;
+      const secret = (isSecretKey(k) || siblingSecret && k === "value") && v !== null && v !== void 0;
       setOwn(out, k, secret ? placeholder(typeof v === "string" ? v : canonical(v)) : redactInner(v, depth + 1, seen));
     }
     return out;
@@ -125,7 +132,7 @@ function differingPaths(a, b, path = "", depth = 0) {
   return out.slice(0, 12);
 }
 var SECRET_SCAN = new RegExp(
-  SECRET_VALUE.source.replaceAll("{8,}", "{16,}").replaceAll("{10,}", "{20,}").replaceAll("{12,}", "{16,}").replace(String.raw`xox[baprs]-[A-Za-z0-9\-]{16,}`, String.raw`xox[baprs]-[A-Za-z0-9\-]{8,}`).replace(String.raw`npm_[A-Za-z0-9]{16,}`, String.raw`npm_[A-Za-z0-9]{8,}`),
+  SECRET_VALUE.source.replaceAll("{8,}", "{16,}").replaceAll("{10,}", "{20,}").replaceAll("{12,}", "{16,}").replace(String.raw`xox[baprs]-[A-Za-z0-9\-]{16,}`, String.raw`xox[baprs]-[A-Za-z0-9\-]{8,}`).replace(String.raw`npm_[A-Za-z0-9]{16,}`, String.raw`npm_[A-Za-z0-9]{8,}`).replace(String.raw`(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}`, String.raw`(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}`).replace(String.raw`whsec_[A-Za-z0-9]{16,}`, String.raw`whsec_[A-Za-z0-9]{8,}`).replace(String.raw`ya29\.[A-Za-z0-9_\-]{16,}`, String.raw`ya29\.[A-Za-z0-9_\-]{8,}`),
   "g"
 );
 function scanSecrets(text) {
@@ -147,10 +154,10 @@ function scanSecretKeys(value) {
       }
       const entries = Object.entries(v);
       const nameVal = entries.find(([k]) => k === "name" || k === "key")?.[1];
-      const siblingSecret = typeof nameVal === "string" && SECRET_KEY.test(nameVal.trim());
+      const siblingSecret = typeof nameVal === "string" && isSecretKey(nameVal.trim());
       for (const [k, val] of entries) {
         const p = path ? `${path}.${k}` : k;
-        const secretKey = SECRET_KEY.test(k) || siblingSecret && k === "value";
+        const secretKey = isSecretKey(k) || siblingSecret && k === "value";
         if (secretKey && val !== null && val !== void 0 && val !== "" && !(typeof val === "string" && PLACEHOLDER.test(val))) {
           out.push(p);
           continue;
@@ -168,7 +175,8 @@ function scanSecretKeys(value) {
 // src/store.ts
 import { readFileSync, writeFileSync, appendFileSync, statSync } from "node:fs";
 function serializeTrace(trace) {
-  return [JSON.stringify(trace.header), ...trace.events.map((e) => JSON.stringify(e))].join("\n") + "\n";
+  const events = [...trace.events].sort((x, y) => x.seq - y.seq);
+  return [JSON.stringify(trace.header), ...events.map((e) => JSON.stringify(e))].join("\n") + "\n";
 }
 var KINDS = /* @__PURE__ */ new Set(["llm", "mcp", "http"]);
 var STATUSES = /* @__PURE__ */ new Set(["ok", "error", "aborted"]);
@@ -234,6 +242,7 @@ function parseTrace(text, opts = {}) {
   });
   const seenSeq = /* @__PURE__ */ new Set();
   const seenStart = /* @__PURE__ */ new Set();
+  const seenEnd = /* @__PURE__ */ new Set();
   const seenOccurrence = /* @__PURE__ */ new Set();
   const seenIdentity = /* @__PURE__ */ new Set();
   for (const e of events) {
@@ -242,6 +251,10 @@ function parseTrace(text, opts = {}) {
     if (e.startSeq !== void 0) {
       if (seenStart.has(e.startSeq)) throw new Error(`duplicate startSeq ${e.startSeq} in trace (corrupt cassette)`);
       seenStart.add(e.startSeq);
+    }
+    if (e.endSeq !== void 0) {
+      if (seenEnd.has(e.endSeq)) throw new Error(`duplicate endSeq ${e.endSeq} in trace (corrupt cassette)`);
+      seenEnd.add(e.endSeq);
     }
     if (e.callId !== void 0) {
       const k = `${e.parentId ?? ""}\0${e.callId}\0${e.attempt ?? 0}`;
@@ -257,6 +270,7 @@ function parseTrace(text, opts = {}) {
       seenOccurrence.add(k);
     }
   }
+  events.sort((x, y) => x.seq - y.seq);
   return { header, events };
 }
 function migrateTrace(trace) {
@@ -325,6 +339,11 @@ function inspectTrace(trace) {
 function verifyTrace(trace) {
   const secretShapes = scanSecrets(serializeTrace(trace));
   const secretKeys = [];
+  if (trace.header.toolSchemas !== void 0) {
+    for (const p of scanSecretKeys(trace.header.toolSchemas)) {
+      secretKeys.push(`header.toolSchemas.${p}`);
+    }
+  }
   trace.events.forEach((e, i) => {
     for (const p of scanSecretKeys(e.request)) secretKeys.push(`events[${i}].request.${p}`);
     for (const p of scanSecretKeys(e.response)) secretKeys.push(`events[${i}].response.${p}`);
@@ -341,6 +360,21 @@ function verifyTraceText(text) {
 
 // src/diff.ts
 var WRITE_HINT = /(write|delete|remove|create|update|insert|send|exec|run|push|deploy|transfer|pay)/i;
+function normalizeToolCalls(toolCalls) {
+  if (!Array.isArray(toolCalls)) return toolCalls;
+  return toolCalls.map((tc) => {
+    if (tc === null || typeof tc !== "object") return tc;
+    const t = tc;
+    let args = t["arguments"];
+    if (typeof args === "string" && args.trim()) {
+      try {
+        args = JSON.parse(args);
+      } catch {
+      }
+    }
+    return { ...t["name"] !== void 0 ? { name: t["name"] } : {}, arguments: args };
+  });
+}
 function semanticResponse(response) {
   if (response === null || typeof response !== "object") return response;
   const r = response;
@@ -352,6 +386,9 @@ function semanticResponse(response) {
       sse: {
         content: sse["content"],
         ...sse["toolInputJson"] !== void 0 ? { toolInputJson: sse["toolInputJson"] } : {},
+        // Streamed tool calls are trajectory semantics: a fork in tool
+        // name/arguments must surface even when text content is identical.
+        ...sse["toolCalls"] !== void 0 ? { toolCalls: normalizeToolCalls(sse["toolCalls"]) } : {},
         ...sse["finishReason"] !== void 0 ? { finishReason: sse["finishReason"] } : {}
       }
     };
@@ -360,8 +397,28 @@ function semanticResponse(response) {
     const { chunks: _c, chunkDelaysMs: _d, usage: _u, ...rest } = payload;
     return { status: r["status"], payload: rest };
   }
+  if ("status" in r && "payload" in r) {
+    const p = r["payload"];
+    const cleanPayload = p !== null && typeof p === "object" && "usage" in p ? { ...p, usage: void 0 } : p;
+    return { status: r["status"], payload: cleanPayload };
+  }
   if ("usage" in r) return { ...r, usage: void 0 };
   return response;
+}
+function alignLegacyToolCalls(semA, semB) {
+  const sseOf = (v) => v !== null && typeof v === "object" ? v["sse"] : void 0;
+  const a = sseOf(semA), b = sseOf(semB);
+  if (!a || !b) return [semA, semB];
+  const aHas = "toolCalls" in a, bHas = "toolCalls" in b;
+  if (aHas === bHas) return [semA, semB];
+  const strip = (v) => {
+    const copy = { ...v };
+    const sse = { ...copy["sse"] };
+    delete sse["toolCalls"];
+    copy["sse"] = sse;
+    return copy;
+  };
+  return [aHas ? strip(semA) : semA, bHas ? strip(semB) : semB];
 }
 function label(e) {
   return e.kind === "mcp" ? `mcp:${e.tool ?? "?"}` : `${e.kind}:${e.model ?? "?"}`;
@@ -497,7 +554,7 @@ function diffTraces(a, b, opts = {}) {
   for (const [x, y] of pairs) {
     const ea = a.events[x], eb = b.events[y];
     const reqSame = canonical(ea.request) === canonical(eb.request);
-    const semA = semanticResponse(ea.response), semB = semanticResponse(eb.response);
+    const [semA, semB] = alignLegacyToolCalls(semanticResponse(ea.response), semanticResponse(eb.response));
     const resSame = ea.status === eb.status && canonical(semA) === canonical(semB);
     const labelSame = label(ea) === label(eb);
     const status = !labelSame || !reqSame ? "arg-drift" : !resSame ? "output-drift" : reordered.has(x) ? "order-drift" : "same";
@@ -669,6 +726,8 @@ ${stat("steps", diff.entries.length)}${stat("same", diff.summary.same)}${stat("a
 <select id="f-sev" aria-label="Filter by severity"><option value="">all severities</option><option value="fatal">fatal</option><option value="warn">warn</option><option value="info">info</option></select>
 <label><input type="checkbox" id="hide-same"> hide same</label>
 ${downstreamCount ? `<button type="button" id="toggle-cascade" aria-expanded="true">Collapse downstream cascade (${downstreamCount})</button>` : ""}
+<button type="button" id="expand-all">Expand all details</button>
+<button type="button" id="collapse-all">Collapse details</button>
 <button type="button" id="theme" aria-label="Toggle color theme">\u25D0 theme</button>
 <span class="sub" id="count" aria-live="polite"></span>
 </div>
@@ -695,6 +754,10 @@ count.textContent=n+" / "+rows.length+" rows";}
 var tc=document.getElementById("toggle-cascade");
 if(tc)tc.addEventListener("click",function(){cascade=!cascade;tc.setAttribute("aria-expanded",String(cascade));
 tc.textContent=(cascade?"Collapse":"Expand")+" downstream cascade";apply();});
+document.getElementById("expand-all").addEventListener("click",function(){
+document.querySelectorAll("details").forEach(function(d){d.open=true;});});
+document.getElementById("collapse-all").addEventListener("click",function(){
+document.querySelectorAll("details").forEach(function(d){d.open=false;});});
 document.getElementById("theme").addEventListener("click",function(){
 var cur=document.documentElement.getAttribute("data-theme");
 var dark=cur?cur==="dark":window.matchMedia("(prefers-color-scheme: dark)").matches;
@@ -758,28 +821,81 @@ function escHtml(s) {
 function matrixHtml(rows, baselineLabel = "baseline") {
   const body = rows.map((r) => {
     const drift = r.summary["arg-drift"] + r.summary["output-drift"] + r.summary.added + r.summary.removed + r.summary["order-drift"];
-    return `<tr class="${escHtml(r.verdict)}"><td><code>${escHtml(r.label)}</code></td><td>${escHtml(r.verdict)}</td><td>${r.firstFork === null ? "\u2014" : `#${r.firstFork} ${escHtml(r.firstForkLabel ?? "")}`}</td><td>${drift}</td><td>${r.tokens}</td><td>${r.tokenDeltaPct === null ? "\u2014" : `${r.tokenDeltaPct >= 0 ? "+" : ""}${r.tokenDeltaPct.toFixed(1)}%`}</td></tr>`;
+    const search = `${r.label} ${r.verdict} ${r.firstForkLabel ?? ""}`.toLowerCase();
+    return `<tr class="${escHtml(r.verdict)}" data-search="${escHtml(search)}" data-label="${escHtml(r.label)}" data-verdict="${escHtml(r.verdict)}" data-fork="${r.firstFork ?? ""}" data-drift="${drift}" data-tokens="${r.tokens}" data-delta="${r.tokenDeltaPct ?? ""}"><td><code>${escHtml(r.label)}</code></td><td>${escHtml(r.verdict)}</td><td>${r.firstFork === null ? "\u2014" : `#${r.firstFork} ${escHtml(r.firstForkLabel ?? "")}`}</td><td>${drift}</td><td>${r.tokens}</td><td>${r.tokenDeltaPct === null ? "\u2014" : `${r.tokenDeltaPct >= 0 ? "+" : ""}${r.tokenDeltaPct.toFixed(1)}%`}</td></tr>`;
   }).join("\n");
+  const counts = {
+    identical: rows.filter((r) => r.verdict === "identical").length,
+    drift: rows.filter((r) => r.verdict === "drift").length,
+    fatal: rows.filter((r) => r.verdict === "fatal-drift").length
+  };
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>Trajectory matrix \u2014 ${escHtml(baselineLabel)}</title>
 <style>
-:root{--bg:#fff;--fg:#1a1d21;--border:#d6dce2;--card:#f4f6f8;--code:#0b5cad}
-@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6edf3;--border:#30363d;--card:#161b22;--code:#79c0ff}}
-body{font-family:system-ui,sans-serif;margin:0 auto;max-width:900px;padding:1.5rem 1rem;background:var(--bg);color:var(--fg)}
+:root{--bg:#fff;--fg:#1a1d21;--muted:#5b6470;--border:#d6dce2;--card:#f4f6f8;--code:#0b5cad;--focus:#0b5cad}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0d1117;--fg:#e6edf3;--muted:#9aa7b4;--border:#30363d;--card:#161b22;--code:#79c0ff;--focus:#79c0ff}}
+:root[data-theme="dark"]{--bg:#0d1117;--fg:#e6edf3;--muted:#9aa7b4;--border:#30363d;--card:#161b22;--code:#79c0ff;--focus:#79c0ff}
+*{box-sizing:border-box}body{font-family:system-ui,-apple-system,sans-serif;margin:0 auto;max-width:900px;padding:1.5rem 1rem;background:var(--bg);color:var(--fg);line-height:1.45}
 table{border-collapse:collapse;width:100%}td,th{border:1px solid var(--border);padding:.45rem .6rem;text-align:left}
+th button{all:unset;cursor:pointer;font-weight:650}th button:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 tr.fatal-drift{background:#fdecec}tr.drift{background:#fff4d6}
-@media (prefers-color-scheme:dark){tr.fatal-drift{background:#3d1418}tr.drift{background:#33270a}}
-code{color:var(--code);word-break:break-all}.sub{opacity:.75}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]) tr.fatal-drift{background:#3d1418}:root:not([data-theme="light"]) tr.drift{background:#33270a}}
+:root[data-theme="dark"] tr.fatal-drift{background:#3d1418}:root[data-theme="dark"] tr.drift{background:#33270a}
+code{color:var(--code);word-break:break-all}.sub{color:var(--muted)}
+.controls{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;margin:1rem 0}
+.controls input[type=search]{flex:1 1 12rem;padding:.45rem .6rem;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg)}
+.controls button{padding:.45rem .6rem;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--fg);cursor:pointer}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+[hidden]{display:none!important}
+@media print{.controls{display:none}}
 </style></head>
 <body><h1>Trajectory matrix</h1>
-<p class="sub">Baseline <code>${escHtml(baselineLabel)}</code> \xB7 ${rows.length} variant(s) \xB7 warn-only by default: matrix reds are sampling signals, not a gate.</p>
-<table><thead><tr><th>variant</th><th>verdict</th><th>first fork</th><th>drift steps</th><th>tokens</th><th>\u0394 tokens</th></tr></thead>
+<p class="sub">Baseline <code>${escHtml(baselineLabel)}</code> \xB7 ${rows.length} variant(s): ${counts.identical} identical \xB7 ${counts.drift} drift \xB7 ${counts.fatal} fatal-drift \xB7 warn-only by default: matrix reds are sampling signals, not a gate.</p>
+<div class="controls" role="search">
+<input type="search" id="q" placeholder="Filter variants\u2026" aria-label="Filter variants">
+<button type="button" id="theme" aria-label="Toggle color theme">\u25D0 theme</button>
+<span class="sub" id="count" aria-live="polite"></span>
+</div>
+<table><thead><tr>${[["label", "variant"], ["verdict", "verdict"], ["fork", "first fork"], ["drift", "drift steps"], ["tokens", "tokens"], ["delta", "\u0394 tokens"]].map(([k, label2]) => `<th aria-sort="none"><button type="button" data-sort="${k}">${label2} \u2195</button></th>`).join("")}</tr></thead>
 <tbody>
 ${body}
-</tbody></table></body></html>
+</tbody></table>
+<script>
+(function(){
+"use strict";
+var tbody=document.querySelector("tbody");
+var rows=[].slice.call(tbody.querySelectorAll("tr"));
+var q=document.getElementById("q"),count=document.getElementById("count");
+function apply(){var needle=q.value.trim().toLowerCase(),n=0;
+rows.forEach(function(r){var show=!needle||r.dataset.search.indexOf(needle)>=0;
+r.hidden=!show;if(show)n++;});
+count.textContent=n+" / "+rows.length+" variants";}
+q.addEventListener("input",apply);
+var dir={};
+document.querySelectorAll("[data-sort]").forEach(function(btn){
+btn.addEventListener("click",function(){
+var key=btn.dataset.sort;dir[key]=dir[key]==="asc"?"desc":"asc";
+var numeric=key!=="label"&&key!=="verdict";
+rows.sort(function(x,y){
+var a=x.dataset[key],b=y.dataset[key];
+var cmp=numeric?((a===""?Infinity:Number(a))-(b===""?Infinity:Number(b))):String(a).localeCompare(String(b));
+return dir[key]==="asc"?cmp:-cmp;});
+rows.forEach(function(r){tbody.appendChild(r);});
+document.querySelectorAll("th").forEach(function(th){th.setAttribute("aria-sort","none");});
+btn.closest("th").setAttribute("aria-sort",dir[key]==="asc"?"ascending":"descending");
+btn.textContent=btn.textContent.replace(/[\u2195\u2191\u2193]$/,"")+(dir[key]==="asc"?"\u2191":"\u2193");
+});});
+document.getElementById("theme").addEventListener("click",function(){
+var cur=document.documentElement.getAttribute("data-theme");
+var dark=cur?cur==="dark":window.matchMedia("(prefers-color-scheme: dark)").matches;
+document.documentElement.setAttribute("data-theme",dark?"light":"dark");});
+apply();
+})();
+</script>
+</body></html>
 `;
 }
 
@@ -791,7 +907,8 @@ Usage:
                  [--fail-on fatal|warn|never] [--write-tools tool1,tool2]
   forkpoint inspect <trace.jsonl> [--json]
   forkpoint verify <trace.jsonl>          Scan for un-redacted secrets (pre-commit)
-  forkpoint accept <candidate.jsonl> <baseline.jsonl>   Promote candidate to baseline
+  forkpoint accept <candidate.jsonl> <baseline.jsonl> [--allow-secrets]
+                                                Promote candidate to baseline (refuses un-redacted secrets)
   forkpoint migrate <trace.jsonl> [out.jsonl]   Upgrade a v1 cassette to schema v2 (default: in place)
   forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--html <out.html>] [--fail-on never|warn|fatal]
                                                 Multi-variant verdict table (warn-only unless --fail-on)
@@ -806,7 +923,7 @@ var ALLOWED_FLAGS = {
   diff: { bool: ["--md", "--json"], value: ["--html", "--fail-on", "--write-tools"] },
   inspect: { bool: ["--json"], value: [] },
   verify: { bool: [], value: [] },
-  accept: { bool: [], value: [] },
+  accept: { bool: ["--allow-secrets"], value: [] },
   migrate: { bool: [], value: [] },
   matrix: { bool: ["--json"], value: ["--fail-on", "--html"] }
 };
@@ -814,6 +931,9 @@ function sameFile(a, b) {
   const ra = existsSync(a) ? realpathSync(a) : resolve(a);
   const rb = existsSync(b) ? realpathSync(b) : resolve(b);
   return ra === rb;
+}
+function termSafe(s) {
+  return s.replace(/[\u0000-\u001f\u007f-\u009f]/g, "?");
 }
 function main(argv) {
   const [cmd, ...rest] = argv;
@@ -869,6 +989,7 @@ function main(argv) {
   try {
     if (cmd === "diff") {
       arity(2, "forkpoint diff <baseline.jsonl> <candidate.jsonl>");
+      if (flags.has("--json") && flags.has("--md")) fail("--json and --md are mutually exclusive");
       const [aPath, bPath] = positional;
       const failOn = failOnChecked("fatal");
       const a = readTrace(aPath), b = readTrace(bPath);
@@ -892,10 +1013,10 @@ function main(argv) {
         console.log(JSON.stringify(inspectTrace(trace), null, 2));
         return;
       }
-      console.log(`trace ${trace.header.traceId} \xB7 schema v${trace.header.schemaVersion} \xB7 ${trace.events.length} events \xB7 created ${trace.header.createdAt}`);
-      if (trace.header.toolSchemasHash) console.log(`toolSchemasHash ${trace.header.toolSchemasHash.slice(0, 12)}\u2026`);
+      console.log(`trace ${termSafe(trace.header.traceId)} \xB7 schema v${trace.header.schemaVersion} \xB7 ${trace.events.length} events \xB7 created ${termSafe(trace.header.createdAt)}`);
+      if (trace.header.toolSchemasHash) console.log(`toolSchemasHash ${termSafe(trace.header.toolSchemasHash.slice(0, 12))}\u2026`);
       for (const e of trace.events) {
-        console.log(`#${e.seq} ${e.kind}${e.tool ? `:${e.tool}` : e.model ? `:${e.model}` : ""} ${e.status}${e.replayed ? " (replayed)" : ""} ${e.durationMs}ms key=${e.matchKey.slice(0, 8)} occ=${e.occurrence}${e.callId ? ` call=${e.parentId ? `${e.parentId}/` : ""}${e.callId}#${e.attempt ?? 0}` : ""}${e.parallelGroupId ? ` \u2225${e.parallelGroupId}` : ""}`);
+        console.log(`#${e.seq} ${e.kind}${e.tool ? `:${termSafe(e.tool)}` : e.model ? `:${termSafe(e.model)}` : ""} ${e.status}${e.replayed ? " (replayed)" : ""} ${e.durationMs}ms key=${termSafe(e.matchKey.slice(0, 8))} occ=${e.occurrence}${e.callId ? ` call=${e.parentId ? `${termSafe(e.parentId)}/` : ""}${termSafe(e.callId)}#${e.attempt ?? 0}` : ""}${e.parallelGroupId ? ` \u2225${termSafe(e.parallelGroupId)}` : ""}`);
       }
     } else if (cmd === "verify") {
       arity(1, "forkpoint verify <trace.jsonl>");
@@ -915,13 +1036,25 @@ function main(argv) {
       const [candidate, baseline] = positional;
       if (sameFile(candidate, baseline)) fail("accept: candidate and baseline are the same file");
       readTrace(candidate);
+      if (!flags.has("--allow-secrets")) {
+        const check = verifyTraceText(readFileSync2(candidate, "utf8"));
+        if (!check.ok) {
+          const parts = [
+            ...check.secretShapes.map((x) => `secret-shaped value ${x}`),
+            ...check.secretKeys.map((x) => `un-redacted secret key at ${x}`)
+          ];
+          console.error(`\u2717 refusing to accept ${candidate}: ${parts.length} possible un-redacted secret(s): ${parts.join(", ")}`);
+          console.error("Re-record with redaction on, or pass --allow-secrets if this baseline stays private.");
+          process.exit(1);
+        }
+      }
       copyFileSync(candidate, baseline);
       console.log(`baseline updated: ${baseline} \u2190 ${candidate} (review the diff before committing)`);
     } else if (cmd === "migrate") {
       if (positional.length < 1 || positional.length > 2) fail("usage: forkpoint migrate <trace.jsonl> [out.jsonl]");
       const [path, out] = positional;
       const trace = readTrace(path);
-      if (trace.header.schemaVersion === 2) {
+      if (trace.header.schemaVersion === 2 && !out) {
         console.log(`${path} is already schema v2`);
         return;
       }
@@ -929,7 +1062,7 @@ function main(argv) {
       const tmp = `${target}.forkpoint-tmp`;
       writeFileSync2(tmp, serializeTrace(migrateTrace(trace)));
       renameSync(tmp, target);
-      console.log(`migrated ${path} schema v1 -> v2${out ? ` (${out})` : ""}; seq semantics annotated as completion order`);
+      console.log(trace.header.schemaVersion === 2 ? `${path} is already schema v2; wrote ${target}` : `migrated ${path} schema v1 -> v2${out ? ` (${out})` : ""}; seq semantics annotated as completion order`);
     } else if (cmd === "matrix") {
       const [basePath, ...specs] = positional;
       if (!basePath || specs.length === 0) {
@@ -937,15 +1070,21 @@ function main(argv) {
       }
       const failOn = failOnChecked("never");
       const baseline = readTrace(basePath);
+      const seenLabels = /* @__PURE__ */ new Set();
       const candidates = specs.map((spec2) => {
         const eq = spec2.indexOf("=");
         if (eq <= 0) fail(`matrix candidate must be label=path, got "${spec2}"`);
-        return { label: spec2.slice(0, eq), trace: readTrace(spec2.slice(eq + 1)) };
+        const label2 = spec2.slice(0, eq);
+        if (seenLabels.has(label2)) fail(`matrix duplicate label "${label2}" (rows would be indistinguishable)`);
+        seenLabels.add(label2);
+        return { label: label2, path: spec2.slice(eq + 1), trace: readTrace(spec2.slice(eq + 1)) };
       });
-      const rows = matrixReport(baseline, candidates);
+      const rows = matrixReport(baseline, candidates.map(({ label: label2, trace }) => ({ label: label2, trace })));
       const matrixHtmlOut = flag("--html");
       if (matrixHtmlOut) {
-        if (sameFile(matrixHtmlOut, basePath)) fail("--html output must not overwrite the baseline trace");
+        if (sameFile(matrixHtmlOut, basePath) || candidates.some((c) => sameFile(matrixHtmlOut, c.path))) {
+          fail("--html output must not overwrite an input trace");
+        }
         writeFileSync2(matrixHtmlOut, matrixHtml(rows, basePath));
         console.error(`HTML report written to ${matrixHtmlOut}`);
       }

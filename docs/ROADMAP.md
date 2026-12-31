@@ -189,6 +189,12 @@ Goal: let others extend capture without forking core.
 - [x] Performance: 10k-event diff ~80ms locally (gate <1s, perf test +
       `npm run bench`); parse ceilings document the memory bound;
       TraceWriter is append-only streaming.
+- [x] Gate-trustworthiness pass (multi-AI review): streamed tool-call
+      aggregation + diff, strict-replay zero-network MCP reads
+      (`listTools` from recorded header schemas), `assertExhausted`,
+      wrapFetch fidelity (Request method, anchored URL matching, Gemini
+      streaming, non-JSON/204 replay, non-string body fail-loud),
+      `accept` secret gate, CLI clobber/escape fixes. 116 tests.
 - [ ] Docs site or single-page docs: quickstart, CI recipes, migration,
       FAQ ("why not promptfoo/langfuse"), honest comparison table.
 - [ ] Real-user evidence: ≥3 external repos using the Action, issues

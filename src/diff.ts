@@ -27,6 +27,21 @@ export interface TraceDiff {
 
 const WRITE_HINT = /(write|delete|remove|create|update|insert|send|exec|run|push|deploy|transfer|pay)/i;
 
+/** Tool-call arguments compare as parsed JSON when possible (key order
+ * and 1 vs 1.0 are not drift); unparseable fragments compare raw. */
+function normalizeToolCalls(toolCalls: unknown): unknown {
+  if (!Array.isArray(toolCalls)) return toolCalls;
+  return toolCalls.map((tc) => {
+    if (tc === null || typeof tc !== "object") return tc;
+    const t = tc as Record<string, unknown>;
+    let args: unknown = t["arguments"];
+    if (typeof args === "string" && args.trim()) {
+      try { args = JSON.parse(args); } catch { /* keep raw fragments */ }
+    }
+    return { ...(t["name"] !== undefined ? { name: t["name"] } : {}), arguments: args };
+  });
+}
+
 function semanticResponse(response: unknown): unknown {
   if (response === null || typeof response !== "object") return response;
   const r = response as Record<string, unknown>;
@@ -38,6 +53,9 @@ function semanticResponse(response: unknown): unknown {
       sse: {
         content: sse["content"],
         ...(sse["toolInputJson"] !== undefined ? { toolInputJson: sse["toolInputJson"] } : {}),
+        // Streamed tool calls are trajectory semantics: a fork in tool
+        // name/arguments must surface even when text content is identical.
+        ...(sse["toolCalls"] !== undefined ? { toolCalls: normalizeToolCalls(sse["toolCalls"]) } : {}),
         ...(sse["finishReason"] !== undefined ? { finishReason: sse["finishReason"] } : {}),
       },
     };
@@ -46,10 +64,43 @@ function semanticResponse(response: unknown): unknown {
     const { chunks: _c, chunkDelaysMs: _d, usage: _u, ...rest } = payload;
     return { status: r["status"], payload: rest };
   }
+  // wrapFetch non-streaming shape {status, headers, payload}: headers
+  // (request ids, rate-limit counters) are transport noise, not drift.
+  if (typeof r["status"] === "number" && "payload" in r) {
+    const p = r["payload"];
+    const cleanPayload = p !== null && typeof p === "object" && "usage" in (p as Record<string, unknown>)
+      ? { ...(p as Record<string, unknown>), usage: undefined }
+      : p;
+    return { status: r["status"], payload: cleanPayload };
+  }
   // Token usage is reported separately (tokenDeltaPct / matrix); a pure
   // usage change is cost drift, not trajectory drift.
   if ("usage" in r) return { ...r, usage: undefined };
   return response;
+}
+
+/**
+ * Legacy cassettes recorded before toolCalls aggregation have an `sse`
+ * aggregate without the field: absence means "not captured", not "no
+ * tool calls". When exactly one side is legacy, drop toolCalls from the
+ * comparison instead of false-flagging every re-recorded stream.
+ */
+function alignLegacyToolCalls(semA: unknown, semB: unknown): [unknown, unknown] {
+  const sseOf = (v: unknown) => (v !== null && typeof v === "object"
+    ? (v as Record<string, unknown>)["sse"] as Record<string, unknown> | undefined
+    : undefined);
+  const a = sseOf(semA), b = sseOf(semB);
+  if (!a || !b) return [semA, semB];
+  const aHas = "toolCalls" in a, bHas = "toolCalls" in b;
+  if (aHas === bHas) return [semA, semB];
+  const strip = (v: unknown) => {
+    const copy = { ...(v as Record<string, unknown>) };
+    const sse = { ...(copy["sse"] as Record<string, unknown>) };
+    delete sse["toolCalls"];
+    copy["sse"] = sse;
+    return copy;
+  };
+  return [aHas ? strip(semA) : semA, bHas ? strip(semB) : semB];
 }
 
 function label(e: TraceEvent): string {
@@ -197,7 +248,7 @@ export function diffTraces(a: Trace, b: Trace, opts: DiffOptions = {}): TraceDif
     // Semantic response compare: stream chunk boundaries/timing/raw bytes
     // and replay headers are transport noise, not trajectory drift.
     // Event status (ok vs aborted vs error) IS drift.
-    const semA = semanticResponse(ea.response), semB = semanticResponse(eb.response);
+    const [semA, semB] = alignLegacyToolCalls(semanticResponse(ea.response), semanticResponse(eb.response));
     const resSame = ea.status === eb.status && canonical(semA) === canonical(semB);
     // A paired step that changed tool/model identity is drift even when
     // args happen to match (read_file -> delete_file with same {path}).
@@ -427,6 +478,8 @@ ${stat("steps", diff.entries.length)}${stat("same", diff.summary.same)}${stat("a
 <select id="f-sev" aria-label="Filter by severity"><option value="">all severities</option><option value="fatal">fatal</option><option value="warn">warn</option><option value="info">info</option></select>
 <label><input type="checkbox" id="hide-same"> hide same</label>
 ${downstreamCount ? `<button type="button" id="toggle-cascade" aria-expanded="true">Collapse downstream cascade (${downstreamCount})</button>` : ""}
+<button type="button" id="expand-all">Expand all details</button>
+<button type="button" id="collapse-all">Collapse details</button>
 <button type="button" id="theme" aria-label="Toggle color theme">◐ theme</button>
 <span class="sub" id="count" aria-live="polite"></span>
 </div>
@@ -453,6 +506,10 @@ count.textContent=n+" / "+rows.length+" rows";}
 var tc=document.getElementById("toggle-cascade");
 if(tc)tc.addEventListener("click",function(){cascade=!cascade;tc.setAttribute("aria-expanded",String(cascade));
 tc.textContent=(cascade?"Collapse":"Expand")+" downstream cascade";apply();});
+document.getElementById("expand-all").addEventListener("click",function(){
+document.querySelectorAll("details").forEach(function(d){d.open=true;});});
+document.getElementById("collapse-all").addEventListener("click",function(){
+document.querySelectorAll("details").forEach(function(d){d.open=false;});});
 document.getElementById("theme").addEventListener("click",function(){
 var cur=document.documentElement.getAttribute("data-theme");
 var dark=cur?cur==="dark":window.matchMedia("(prefers-color-scheme: dark)").matches;

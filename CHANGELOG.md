@@ -2,6 +2,39 @@
 
 ## 0.4.0 — unreleased (Roadmap Phase 6 hardening)
 
+- Gate-trustworthiness pass (multi-AI review: Gemini prioritized,
+  DeepSeek generated boundary cases, curated): streamed tool calls are
+  now semantics — `aggregateSSE` aggregates OpenAI `delta.tool_calls`
+  and Anthropic `tool_use` blocks into `toolCalls` (name + arguments,
+  provider ids dropped), and diff flags name/argument drift even when
+  text content is identical (legacy aggregates without the field are
+  compared without it, never false-flagged). `strict-replay` is truly
+  zero-network for MCP: `listTools` is served from the recorded
+  `toolSchemas` header field, legacy hash-only cassettes and
+  unrecorded MCP reads fail closed instead of going live.
+  `recorder.assertExhausted()` / `remainingBaseline` catch agents that
+  stop early and never consume part of the baseline.
+- `wrapFetch` fidelity: `Request` method preserved (was defaulting to
+  POST), endpoint matching path-segment anchored (`/api/messages-archive`
+  passes through), Gemini `streamGenerateContent?alt=sse` recognized as
+  streaming, non-JSON responses replay verbatim with recorded
+  content-type/safe headers, 204/205/304 replay bodyless, and
+  non-string bodies (FormData/Blob/ArrayBuffer) fail loud before any
+  live call instead of fingerprint-colliding.
+- CLI deterministic fixes: `accept` refuses un-redacted secrets
+  (`--allow-secrets` waives), `matrix --html` refuses to overwrite
+  candidate traces and duplicate labels are rejected, `migrate` with an
+  explicit out path always writes it, `inspect` neutralizes terminal
+  escapes in cassette-controlled names, `diff --json --md` is a usage
+  error. Redaction/scan add Stripe `sk_live_`/`rk_*`, `whsec_`, Google
+  `ya29.` shapes and vendor-prefixed key names (`x-goog-api-key`,
+  `openai-api-key`, Azure subscription key). Recorder input validation
+  (mode/identity/attempt) prevents emitting unreadable cassettes;
+  `header()` identity is stable; `parseTrace` rejects duplicate
+  `endSeq` and normalizes events to seq order; `ReplayMissError`
+  candidates are closest-first. `matrixHtml` gains search/sort/theme;
+  `diffHtml` gains expand/collapse-all. 116 tests.
+
 - Programmatic completeness: `inspectTrace`, `verifyTrace` /
   `verifyTraceText`, `diffReport`, `matrixHtml`, `scanSecretKeys`
   exported; CLI gains `diff --json|--write-tools`, `inspect --json`,

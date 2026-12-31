@@ -17,6 +17,14 @@ export interface TraceHeader {
   traceId: string;
   createdAt: string;
   toolSchemasHash?: string;
+  /**
+   * Recorded MCP `listTools` result (redacted), so strict-replay can
+   * serve it without touching the live server. Optional for backward
+   * compatibility: legacy cassettes carry only `toolSchemasHash`, and
+   * strict-replay `listTools` against them fails closed with a
+   * re-record hint instead of silently going live.
+   */
+  toolSchemas?: unknown;
   systemPromptHash?: string;
   gitSha?: string;
   dirtyTreeHash?: string;
@@ -107,6 +115,8 @@ export interface RecorderOptions {
   writeTools?: string[];
   traceId?: string;
   toolSchemasHash?: string;
+  /** Pre-recorded MCP listTools result to stamp into the header. */
+  toolSchemas?: unknown;
   systemPromptHash?: string;
   gitSha?: string;
   dirtyTreeHash?: string;

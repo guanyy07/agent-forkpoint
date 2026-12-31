@@ -11,5 +11,5 @@ export type { MatrixCandidate, MatrixRow } from "./matrix.js";
 export { captureGitFingerprint } from "./git.js";
 export type { GitFingerprint } from "./git.js";
 export { canonical, fingerprint, redactValue, stripNoise, prepare, aggregateSSE, scanSecrets, scanSecretKeys } from "./normalize.js";
-export type { SseAggregate } from "./normalize.js";
+export type { SseAggregate, SseToolCall } from "./normalize.js";
 export type { Trace, TraceEvent, TraceHeader, RecorderOptions, RecorderInterceptor, CallOptions, Mode, EventKind, EventStatus } from "./types.js";

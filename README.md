@@ -48,7 +48,7 @@ import { FlightRecorder, wrapFetch, wrapMcpClient, writeTrace, readTrace } from 
 // 1. Record once, live.
 const rec = new FlightRecorder({ mode: "record", writeTools: ["write_file"] });
 const fetch = wrapFetch(rec, globalThis.fetch);          // OpenAI-compatible / Anthropic endpoints
-const mcp = wrapMcpClient(rec, myMcpClient);             // callTool frozen, listTools schema-hashed
+const mcp = wrapMcpClient(rec, myMcpClient);             // callTool frozen, listTools recorded + schema-hashed
 await runMyAgent({ fetch, mcp });
 writeTrace("traces/baseline.jsonl", rec.trace());
 
@@ -66,7 +66,10 @@ npx forkpoint verify traces/baseline.jsonl     # pre-commit secret scan
 npx forkpoint accept traces/candidate.jsonl traces/baseline.jsonl
 ```
 
-Exit codes: `0` identical/ok · `1` drift at/above `--fail-on` · `2` usage/IO error.
+Exit codes: `0` identical/ok · `1` drift at/above `--fail-on` (or secrets
+found by `verify`/`accept`) · `2` usage/IO error. `accept` refuses to
+promote a cassette with un-redacted secrets (`--allow-secrets` waives it
+for private baselines).
 `diff`/`inspect` also take `--json`; `diff --write-tools tool1,tool2`
 declares write tools whose names match no built-in write hint;
 `matrix --html out.html` renders the variant table as a report.
@@ -165,6 +168,14 @@ diffHtml 1k rows: 14ms
 | `strict-replay` | frozen | frozen | zero-cost glue-code tests |
 | `mock-llm` | frozen | live | MCP server regression (use with care) |
 
+In `strict-replay`, `listTools` is served from the recorded schema set in
+the cassette header — the live MCP server is never touched (legacy
+cassettes that carry only the schema hash fail closed with a re-record
+hint), and unrecorded MCP reads (`listResources`, `readResource`, …)
+refuse rather than going live. After a replay run, call
+`recorder.assertExhausted()` to fail the gate if the agent stopped early
+and never consumed part of the baseline.
+
 Matching is by canonical request fingerprint (noise-stripped, redacted,
 key-sorted) plus **exact occurrence**, so polling the same tool
 (`pending → done`) replays correctly even when identical calls complete
@@ -248,8 +259,15 @@ semantics annotated, never silently redefined.
   closed if they recorded tool-call input that synthesis would drop.
 - Tool side effects are frozen at the I/O boundary only — a frozen
   `search` does not freeze the database behind it.
-- `wrapFetch` covers fetch-based SDKs (OpenAI-compatible, Anthropic);
-  there is no MITM proxy and no per-vendor SDK patching.
+- `wrapFetch` covers fetch-based SDKs (OpenAI-compatible, Anthropic,
+  Gemini `generateContent`/`streamGenerateContent`); there is no MITM
+  proxy and no per-vendor SDK patching. Non-string request bodies
+  (FormData/Blob/ArrayBuffer) on LLM endpoints fail loud instead of
+  fingerprint-colliding — record those via `recorder.llm()`/`tool()`.
+- Streamed tool calls are aggregated per call (`aggregateSSE().toolCalls`:
+  name + concatenated arguments, provider ids dropped) and diffed
+  semantically; cassettes recorded before that aggregation lack the
+  field and are compared without it rather than false-flagged.
 
 ## GitHub Action
 

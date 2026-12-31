@@ -9,11 +9,17 @@ listed here is internal and may change in any release.
 
 - `new FlightRecorder(options: RecorderOptions)`
 - `FlightRecorder#llm(...)`, `#tool(...)`, `#scope(parentId, fn, opts?)`,
-  `#trace()`, `#flush(...)`
+  `#trace()`, `#flush(...)`, `#assertExhausted()`, `#remainingBaseline`
+  (replay must consume the whole baseline; an early-stopping agent fails
+  the gate instead of passing silently)
 - `wrapFetch(recorder, fetchFn)`, `wrapMcpClient(recorder, client)`
 - `ReplayMissError` (with `.candidates`)
 - Modes: `"record" | "strict-replay" | "frozen-tools" | "mock-llm"`.
-  Semantics are frozen: strict-replay never touches the network;
+  Semantics are frozen: strict-replay never touches the network —
+  including MCP `listTools`, served from the recorded `toolSchemas`
+  header field (legacy hash-only cassettes fail closed with a re-record
+  hint), and unrecorded MCP reads (`listResources`/`listPrompts`/
+  `readResource`/`getPrompt`), which refuse instead of going live;
   frozen-tools calls the live LLM but never a live tool; a replay miss
   on a write tool always fails closed.
 - `RecorderOptions` / `CallOptions` fields: existing names and defaults
@@ -60,9 +66,15 @@ listed here is internal and may change in any release.
 ## Stable: CLI & Action
 
 - Commands `diff / inspect / verify / accept / migrate / matrix`.
-  `diff --json|--write-tools a,b`, `inspect --json`,
-  `matrix --html out.html`. Positional arity is exact — extra paths
-  are usage errors, never silently ignored.
+  `diff --json|--write-tools a,b` (`--json`+`--md` is a usage error),
+  `inspect --json`, `matrix --html out.html` (refuses to overwrite any
+  input trace; duplicate labels rejected), `accept [--allow-secrets]`
+  (refuses un-redacted secrets, exit 1, baseline untouched),
+  `migrate <in> [out]` (explicit `out` is always written, even when the
+  input is already v2). Positional arity is exact — extra paths are
+  usage errors, never silently ignored. `inspect` neutralizes control
+  characters in cassette-controlled names (no terminal-escape injection
+  into CI logs).
 - Exit codes: `0` ok/identical, `1` drift at/above `--fail-on` (or
   secrets found for `verify`), `2` usage/IO error. Unknown flags and
   bad enum values are usage errors (exit 2) — a typo must never
@@ -80,14 +92,36 @@ listed here is internal and may change in any release.
   `Date` and `BigInt` instead of colliding them with `null`/`0`/`{}`;
   non-plain objects (Map/Set/class instances) throw rather than
   canonicalizing to `{}`. Fingerprints of ordinary JSON are unchanged.
-- `parseTrace` rejects duplicate `seq`/`startSeq`, duplicate
+- `parseTrace` rejects duplicate `seq`/`startSeq`/`endSeq`, duplicate
   matchKey+occurrence and duplicate call identities as corrupt
   cassettes (the recorder never emits them; replay would be ambiguous).
+  Events are normalized to `seq` order on read and on serialize
+  (completion-ordered files from concurrent runs stay readable).
+- Recorder inputs are validated eagerly: invalid mode, empty/over-long
+  `callId`/`parentId`/`parallelGroupId`/`traceId`, and negative or
+  fractional `attempt` throw before any counter moves, so the recorder
+  never emits a cassette `parseTrace` would refuse. `header()` identity
+  (`traceId`/`createdAt`) is stable across `trace()` calls.
 - Redaction placeholder format `[REDACTED:<8 hex>]` is frozen (it is
   baked into recorded cassettes' match keys). New secret *patterns*
   may be added in minor releases; removing one is a major bump.
 - `canonical`/`redactValue`/`stripNoise` reject circular structures
   and nesting deeper than 256 levels with a thrown `Error`.
+- `aggregateSSE` also returns `toolCalls` (OpenAI `delta.tool_calls` /
+  legacy `function_call`, Anthropic `tool_use` blocks; name +
+  concatenated arguments, provider ids dropped). Diff compares them
+  semantically (arguments as parsed JSON when possible); a legacy
+  aggregate without the field is compared without it, never
+  false-flagged. `SseToolCall` is exported.
+- `wrapFetch` endpoint matching is path-segment anchored (a REST URL
+  containing `messages` passes through untouched) and covers Gemini
+  `generateContent`/`streamGenerateContent?alt=sse`. Replay preserves
+  recorded status, safe headers and non-JSON bodies verbatim; 204/205/
+  304 replay bodyless. Non-string request bodies on LLM endpoints throw
+  before any live call instead of fingerprint-colliding.
+- `matrixHtml` is interactive like `diffHtml` (search, click-to-sort,
+  theme toggle, verdict counts) under the same self-contained/CSP rules;
+  `diffHtml` gains expand/collapse-all-details.
 
 ## Deprecation policy
 

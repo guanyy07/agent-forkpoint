@@ -2,7 +2,11 @@ import { readFileSync, writeFileSync, appendFileSync, statSync } from "node:fs";
 import type { Trace, TraceEvent, TraceHeader } from "./types.js";
 
 export function serializeTrace(trace: Trace): string {
-  return [JSON.stringify(trace.header), ...trace.events.map((e) => JSON.stringify(e))].join("\n") + "\n";
+  // Seq order on disk, always: consumers (diff above all) read file
+  // order as trajectory order, and a completion-ordered in-memory list
+  // must not leak that ambiguity into the cassette.
+  const events = [...trace.events].sort((x, y) => x.seq - y.seq);
+  return [JSON.stringify(trace.header), ...events.map((e) => JSON.stringify(e))].join("\n") + "\n";
 }
 
 /** Resource ceilings for untrusted cassettes (cassette-as-attack-surface). */
@@ -98,6 +102,7 @@ export function parseTrace(text: string, opts: ParseTraceOptions = {}): Trace {
   // one identity — whichever the index kept last wins, silently).
   const seenSeq = new Set<number>();
   const seenStart = new Set<number>();
+  const seenEnd = new Set<number>();
   const seenOccurrence = new Set<string>();
   const seenIdentity = new Set<string>();
   for (const e of events) {
@@ -106,6 +111,10 @@ export function parseTrace(text: string, opts: ParseTraceOptions = {}): Trace {
     if (e.startSeq !== undefined) {
       if (seenStart.has(e.startSeq)) throw new Error(`duplicate startSeq ${e.startSeq} in trace (corrupt cassette)`);
       seenStart.add(e.startSeq);
+    }
+    if (e.endSeq !== undefined) {
+      if (seenEnd.has(e.endSeq)) throw new Error(`duplicate endSeq ${e.endSeq} in trace (corrupt cassette)`);
+      seenEnd.add(e.endSeq);
     }
     if (e.callId !== undefined) {
       const k = `${e.parentId ?? ""}\0${e.callId}\0${e.attempt ?? 0}`;
@@ -121,6 +130,11 @@ export function parseTrace(text: string, opts: ParseTraceOptions = {}): Trace {
       seenOccurrence.add(k);
     }
   }
+  // Normalize to seq order: TraceWriter appends in completion order,
+  // so a concurrent run's file is legitimately not seq-sorted. Seq is
+  // the trajectory order (start order in v2, completion in v1);
+  // file order is not. Sorting restores semantics without dropping data.
+  events.sort((x, y) => x.seq - y.seq);
   return { header, events };
 }
 

@@ -92,6 +92,11 @@ export interface VerifyResult {
 export function verifyTrace(trace: Trace): VerifyResult {
   const secretShapes = scanSecrets(serializeTrace(trace));
   const secretKeys: string[] = [];
+  if (trace.header.toolSchemas !== undefined) {
+    for (const p of scanSecretKeys(trace.header.toolSchemas)) {
+      secretKeys.push(`header.toolSchemas.${p}`);
+    }
+  }
   trace.events.forEach((e, i) => {
     for (const p of scanSecretKeys(e.request)) secretKeys.push(`events[${i}].request.${p}`);
     for (const p of scanSecretKeys(e.response)) secretKeys.push(`events[${i}].response.${p}`);

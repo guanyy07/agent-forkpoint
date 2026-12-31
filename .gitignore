@@ -2,3 +2,4 @@ node_modules/
 dist/
 *.jsonl
 !examples/**/*.jsonl
+demo-report.html

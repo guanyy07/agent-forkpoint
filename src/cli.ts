@@ -13,7 +13,8 @@ Usage:
                  [--fail-on fatal|warn|never] [--write-tools tool1,tool2]
   forkpoint inspect <trace.jsonl> [--json]
   forkpoint verify <trace.jsonl>          Scan for un-redacted secrets (pre-commit)
-  forkpoint accept <candidate.jsonl> <baseline.jsonl>   Promote candidate to baseline
+  forkpoint accept <candidate.jsonl> <baseline.jsonl> [--allow-secrets]
+                                                Promote candidate to baseline (refuses un-redacted secrets)
   forkpoint migrate <trace.jsonl> [out.jsonl]   Upgrade a v1 cassette to schema v2 (default: in place)
   forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--html <out.html>] [--fail-on never|warn|fatal]
                                                 Multi-variant verdict table (warn-only unless --fail-on)
@@ -30,7 +31,7 @@ const ALLOWED_FLAGS: Record<string, { bool: string[]; value: string[] }> = {
   diff: { bool: ["--md", "--json"], value: ["--html", "--fail-on", "--write-tools"] },
   inspect: { bool: ["--json"], value: [] },
   verify: { bool: [], value: [] },
-  accept: { bool: [], value: [] },
+  accept: { bool: ["--allow-secrets"], value: [] },
   migrate: { bool: [], value: [] },
   matrix: { bool: ["--json"], value: ["--fail-on", "--html"] },
 };
@@ -39,6 +40,11 @@ function sameFile(a: string, b: string): boolean {
   const ra = existsSync(a) ? realpathSync(a) : resolve(a);
   const rb = existsSync(b) ? realpathSync(b) : resolve(b);
   return ra === rb;
+}
+
+/** Cassette-controlled strings must not inject terminal escapes into CI logs. */
+function termSafe(s: string): string {
+  return s.replace(/[\u0000-\u001f\u007f-\u009f]/g, "?");
 }
 
 function main(argv: string[]): void {
@@ -95,6 +101,7 @@ function main(argv: string[]): void {
   try {
     if (cmd === "diff") {
       arity(2, "forkpoint diff <baseline.jsonl> <candidate.jsonl>");
+      if (flags.has("--json") && flags.has("--md")) fail("--json and --md are mutually exclusive");
       const [aPath, bPath] = positional as [string, string];
       const failOn = failOnChecked("fatal");
       const a = readTrace(aPath), b = readTrace(bPath);
@@ -117,13 +124,13 @@ function main(argv: string[]): void {
       const [path] = positional as [string];
       const trace = readTrace(path);
       if (flags.has("--json")) { console.log(JSON.stringify(inspectTrace(trace), null, 2)); return; }
-      console.log(`trace ${trace.header.traceId} · schema v${trace.header.schemaVersion} · ${trace.events.length} events · created ${trace.header.createdAt}`);
-      if (trace.header.toolSchemasHash) console.log(`toolSchemasHash ${trace.header.toolSchemasHash.slice(0, 12)}…`);
+      console.log(`trace ${termSafe(trace.header.traceId)} · schema v${trace.header.schemaVersion} · ${trace.events.length} events · created ${termSafe(trace.header.createdAt)}`);
+      if (trace.header.toolSchemasHash) console.log(`toolSchemasHash ${termSafe(trace.header.toolSchemasHash.slice(0, 12))}…`);
       for (const e of trace.events) {
-        console.log(`#${e.seq} ${e.kind}${e.tool ? `:${e.tool}` : e.model ? `:${e.model}` : ""} ` +
-          `${e.status}${e.replayed ? " (replayed)" : ""} ${e.durationMs}ms key=${e.matchKey.slice(0, 8)} occ=${e.occurrence}` +
-          `${e.callId ? ` call=${e.parentId ? `${e.parentId}/` : ""}${e.callId}#${e.attempt ?? 0}` : ""}` +
-          `${e.parallelGroupId ? ` ∥${e.parallelGroupId}` : ""}`);
+        console.log(`#${e.seq} ${e.kind}${e.tool ? `:${termSafe(e.tool)}` : e.model ? `:${termSafe(e.model)}` : ""} ` +
+          `${e.status}${e.replayed ? " (replayed)" : ""} ${e.durationMs}ms key=${termSafe(e.matchKey.slice(0, 8))} occ=${e.occurrence}` +
+          `${e.callId ? ` call=${e.parentId ? `${termSafe(e.parentId)}/` : ""}${termSafe(e.callId)}#${e.attempt ?? 0}` : ""}` +
+          `${e.parallelGroupId ? ` ∥${termSafe(e.parallelGroupId)}` : ""}`);
       }
     } else if (cmd === "verify") {
       arity(1, "forkpoint verify <trace.jsonl>");
@@ -143,18 +150,34 @@ function main(argv: string[]): void {
       const [candidate, baseline] = positional as [string, string];
       if (sameFile(candidate, baseline)) fail("accept: candidate and baseline are the same file");
       readTrace(candidate); // validate before promoting
+      // Accept is the last gate before a cassette enters git as the
+      // baseline: refuse un-redacted secrets unless explicitly waived.
+      if (!flags.has("--allow-secrets")) {
+        const check = verifyTraceText(readFileSync(candidate, "utf8"));
+        if (!check.ok) {
+          const parts = [
+            ...check.secretShapes.map((x) => `secret-shaped value ${x}`),
+            ...check.secretKeys.map((x) => `un-redacted secret key at ${x}`),
+          ];
+          console.error(`✗ refusing to accept ${candidate}: ${parts.length} possible un-redacted secret(s): ${parts.join(", ")}`);
+          console.error("Re-record with redaction on, or pass --allow-secrets if this baseline stays private.");
+          process.exit(1);
+        }
+      }
       copyFileSync(candidate, baseline);
       console.log(`baseline updated: ${baseline} ← ${candidate} (review the diff before committing)`);
     } else if (cmd === "migrate") {
       if (positional.length < 1 || positional.length > 2) fail("usage: forkpoint migrate <trace.jsonl> [out.jsonl]");
       const [path, out] = positional as [string, string?];
       const trace = readTrace(path);
-      if (trace.header.schemaVersion === 2) { console.log(`${path} is already schema v2`); return; }
+      if (trace.header.schemaVersion === 2 && !out) { console.log(`${path} is already schema v2`); return; }
       const target = out ?? path;
       const tmp = `${target}.forkpoint-tmp`;
       writeFileSync(tmp, serializeTrace(migrateTrace(trace)));
       renameSync(tmp, target);
-      console.log(`migrated ${path} schema v1 -> v2${out ? ` (${out})` : ""}; seq semantics annotated as completion order`);
+      console.log(trace.header.schemaVersion === 2
+        ? `${path} is already schema v2; wrote ${target}`
+        : `migrated ${path} schema v1 -> v2${out ? ` (${out})` : ""}; seq semantics annotated as completion order`);
     } else if (cmd === "matrix") {
       const [basePath, ...specs] = positional;
       if (!basePath || specs.length === 0) {
@@ -162,15 +185,21 @@ function main(argv: string[]): void {
       }
       const failOn = failOnChecked("never");
       const baseline = readTrace(basePath);
+      const seenLabels = new Set<string>();
       const candidates = specs.map((spec) => {
         const eq = spec.indexOf("=");
         if (eq <= 0) fail(`matrix candidate must be label=path, got "${spec}"`);
-        return { label: spec.slice(0, eq), trace: readTrace(spec.slice(eq + 1)) };
+        const label = spec.slice(0, eq);
+        if (seenLabels.has(label)) fail(`matrix duplicate label "${label}" (rows would be indistinguishable)`);
+        seenLabels.add(label);
+        return { label, path: spec.slice(eq + 1), trace: readTrace(spec.slice(eq + 1)) };
       });
-      const rows = matrixReport(baseline, candidates);
+      const rows = matrixReport(baseline, candidates.map(({ label, trace }) => ({ label, trace })));
       const matrixHtmlOut = flag("--html");
       if (matrixHtmlOut) {
-        if (sameFile(matrixHtmlOut, basePath)) fail("--html output must not overwrite the baseline trace");
+        if (sameFile(matrixHtmlOut, basePath) || candidates.some((c) => sameFile(matrixHtmlOut, c.path))) {
+          fail("--html output must not overwrite an input trace");
+        }
         writeFileSync(matrixHtmlOut, matrixHtml(rows, basePath));
         console.error(`HTML report written to ${matrixHtmlOut}`);
       }

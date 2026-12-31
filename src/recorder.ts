@@ -8,11 +8,16 @@ export class ReplayMissError extends Error {
   readonly candidates: Array<{ seq: number; tool?: string; differingPaths: string[] }>;
   constructor(kind: EventKind, tool: string | undefined, request: unknown, pool: TraceEvent[], detail?: string) {
     const same = pool.filter((e) => e.kind === kind && (tool === undefined || e.tool === tool));
-    const candidates = same.slice(0, 3).map((e) => ({
-      seq: e.seq,
-      ...(e.tool !== undefined ? { tool: e.tool } : {}),
-      differingPaths: differingPaths(e.request, request),
-    }));
+    // Closest first (fewest differing paths, then earliest seq): the
+    // first three recorded calls are rarely the useful comparison.
+    const candidates = same
+      .map((e) => ({
+        seq: e.seq,
+        ...(e.tool !== undefined ? { tool: e.tool } : {}),
+        differingPaths: differingPaths(e.request, request),
+      }))
+      .sort((x, y) => x.differingPaths.length - y.differingPaths.length || x.seq - y.seq)
+      .slice(0, 3);
     super(
       `replay miss: no recorded ${kind}${tool ? ` tool "${tool}"` : ""} call matches this request. ` +
       `Fail-closed: the live call was NOT executed. ` +
@@ -70,7 +75,10 @@ export class FlightRecorder {
   private byIdentity = new Map<string, TraceEvent[]>();
   private baselineHasIdentity = false;
   private baselineEvents: TraceEvent[] = [];
-  private inFlight = new Set<string>();
+  private baselineHeader: TraceHeader | undefined;
+  /** Counted, not a Set: concurrent identical calls must not clear each other. */
+  private inFlight = new Map<string, number>();
+  private headerIdentity: { traceId: string; createdAt: string } | undefined;
   private warnedConcurrent = new Set<string>();
   private attemptCounters = new Map<string, number>();
   private identityInFlight = new Set<string>();
@@ -79,11 +87,34 @@ export class FlightRecorder {
   private warnedInterceptors = new Set<RecorderInterceptor>();
 
   constructor(opts: RecorderOptions) {
+    // Validate eagerly (JS callers bypass TS): an invalid mode or an
+    // over-long traceId would otherwise silently produce a cassette
+    // parseTrace refuses to read back.
+    const modes: Mode[] = ["record", "strict-replay", "frozen-tools", "mock-llm"];
+    if (!opts || !modes.includes(opts.mode)) {
+      throw new Error(`invalid mode "${String(opts?.mode)}" (expected ${modes.join(" | ")})`);
+    }
+    for (const field of ["traceId", "toolSchemasHash", "systemPromptHash", "gitSha", "dirtyTreeHash"] as const) {
+      const v = opts[field];
+      if (v !== undefined && (typeof v !== "string" || v.length === 0 || v.length > 4096)) {
+        throw new Error(`${field} must be a non-empty string of at most 4096 chars`);
+      }
+    }
+    for (const field of ["writeTools", "ignorePaths"] as const) {
+      const v = opts[field];
+      if (v !== undefined && (!Array.isArray(v) || v.some((x) => typeof x !== "string" || x.length === 0))) {
+        throw new Error(`${field} must be an array of non-empty strings`);
+      }
+    }
+    if (opts.interceptors !== undefined && !Array.isArray(opts.interceptors)) {
+      throw new Error("interceptors must be an array");
+    }
     this.mode = opts.mode;
     this.opts = opts;
     if (opts.mode !== "record") {
       if (!opts.baseline) throw new Error(`mode "${opts.mode}" requires a baseline trace`);
       this.baselineEvents = opts.baseline.events;
+      this.baselineHeader = opts.baseline.header;
       for (const e of opts.baseline.events) {
         // Exact occurrence, not queue order: a v1 cassette stores events in
         // completion order, so queue-shift would hand occurrence 0 the
@@ -107,17 +138,66 @@ export class FlightRecorder {
   }
 
   header(): TraceHeader {
+    // Memoized identity: trace() called twice is the same trace, so
+    // traceId/createdAt must not change between calls.
+    this.headerIdentity ??= {
+      traceId: this.opts.traceId ?? `trace-${Date.now().toString(36)}`,
+      createdAt: new Date().toISOString(),
+    };
     return {
       type: "header",
       schemaVersion: 2,
       seqSemantics: "start",
-      traceId: this.opts.traceId ?? `trace-${Date.now().toString(36)}`,
-      createdAt: new Date().toISOString(),
+      ...this.headerIdentity,
       ...(this.opts.toolSchemasHash ? { toolSchemasHash: this.opts.toolSchemasHash } : {}),
+      ...(this.opts.toolSchemas !== undefined ? { toolSchemas: this.opts.toolSchemas } : {}),
       ...(this.opts.systemPromptHash ? { systemPromptHash: this.opts.systemPromptHash } : {}),
       ...(this.opts.gitSha ? { gitSha: this.opts.gitSha } : {}),
       ...(this.opts.dirtyTreeHash ? { dirtyTreeHash: this.opts.dirtyTreeHash } : {}),
     };
+  }
+
+  /**
+   * Baseline events this mode was supposed to consume but has not yet
+   * (0 in record mode). Mode-aware: frozen-tools keeps the LLM live, so
+   * recorded LLM events are not "unconsumed"; mock-llm mirrors that.
+   */
+  get remainingBaseline(): number {
+    return this.unconsumedBaseline().length;
+  }
+
+  private unconsumedBaseline(): TraceEvent[] {
+    const frozen = (e: TraceEvent): boolean =>
+      this.mode === "strict-replay" ? true
+      : this.mode === "frozen-tools" ? e.kind !== "llm"
+      : this.mode === "mock-llm" ? e.kind === "llm"
+      : false;
+    const left: TraceEvent[] = [...this.byOccurrence.values()].filter(frozen);
+    for (const q of this.byIdentity.values()) left.push(...q.filter(frozen));
+    return left.sort((x, y) => x.seq - y.seq);
+  }
+
+  /**
+   * Fail if the replay did not consume the whole baseline: an agent
+   * that stops early (skips the final write, takes a shortcut branch)
+   * otherwise passes strict-replay silently, and only a later diff
+   * would notice the removed steps. Call after the agent run, before
+   * gating on trace(). No-op cost in record mode is an error: there
+   * is no baseline to exhaust, and silently passing would hide a
+   * misconfigured gate.
+   */
+  assertExhausted(): void {
+    if (this.mode === "record") {
+      throw new Error("assertExhausted() needs a replay mode with a baseline (record mode has nothing to exhaust)");
+    }
+    const left = this.unconsumedBaseline();
+    if (left.length === 0) return;
+    const shown = left.slice(0, 5)
+      .map((e) => `#${e.seq} ${e.kind}${e.tool ? `:${e.tool}` : e.model ? `:${e.model}` : ""}`)
+      .join(", ");
+    throw new Error(
+      `replay did not exhaust the baseline: ${left.length} recorded call(s) never happened ` +
+      `(${shown}${left.length > 5 ? ", …" : ""}). The agent took a shorter path than the baseline.`);
   }
 
   /** Streams started but not yet landed in the trace. Assert 0 before gating on trace(). */
@@ -130,6 +210,9 @@ export class FlightRecorder {
    * must not hang CI forever).
    */
   async flush(timeoutMs?: number): Promise<void> {
+    if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs < 0)) {
+      throw new Error(`flush timeoutMs must be a finite number >= 0, got ${String(timeoutMs)}`);
+    }
     if (timeoutMs === undefined) {
       while (this.pendingStreams.size > 0) {
         await Promise.allSettled([...this.pendingStreams].map((p) => p.done));
@@ -188,6 +271,24 @@ export class FlightRecorder {
     request: unknown,
     callOpts: CallOptions,
   ): CallContext {
+    // Reject identity values parseTrace would refuse on read-back
+    // (empty/over-long ids, negative/fractional attempt) before they
+    // can land in a cassette. Checked before any counter moves, so a
+    // rejected call does not burn a seq/occurrence.
+    for (const field of ["callId", "parentId", "parallelGroupId"] as const) {
+      const v = callOpts[field];
+      if (v !== undefined && (typeof v !== "string" || v.length === 0 || v.length > 4096)) {
+        throw new Error(`${field} must be a non-empty string of at most 4096 chars`);
+      }
+    }
+    if (callOpts.attempt !== undefined &&
+        (!Number.isSafeInteger(callOpts.attempt) || callOpts.attempt < 0)) {
+      throw new Error(`attempt must be a non-negative integer, got ${String(callOpts.attempt)}`);
+    }
+    if (label.tool !== undefined &&
+        (typeof label.tool !== "string" || label.tool.length === 0 || label.tool.length > 4096)) {
+      throw new Error("tool name must be a non-empty string of at most 4096 chars");
+    }
     // Everything here runs synchronously in call order, so
     // startSeq/occurrence/attempt reflect initiation, not completion.
     const startSeq = this.nextStartSeq++;
@@ -342,7 +443,7 @@ export class FlightRecorder {
       this.warnedConcurrent.add(ctx.matchKey);
       console.warn("[forkpoint] concurrent identical calls without callId: matching is by start occurrence; initiation jitter can swap them — pass { callId } to pin identity");
     }
-    this.inFlight.add(ctx.matchKey);
+    this.inFlight.set(ctx.matchKey, (this.inFlight.get(ctx.matchKey) ?? 0) + 1);
     try {
       const value = await live();
       this.pushLive(ctx, encode(value), "ok");
@@ -354,7 +455,9 @@ export class FlightRecorder {
         aborted ? "aborted" : "error");
       throw err;
     } finally {
-      this.inFlight.delete(ctx.matchKey);
+      const leftInFlight = (this.inFlight.get(ctx.matchKey) ?? 1) - 1;
+      if (leftInFlight <= 0) this.inFlight.delete(ctx.matchKey);
+      else this.inFlight.set(ctx.matchKey, leftInFlight);
       this.endImplicit(ctx);
     }
   }
@@ -561,11 +664,21 @@ export class FlightRecorder {
     return (...args: A) => this.llm(args[0], () => fn(...args), opts);
   }
 
-  /** Hash + record the MCP tool schema set so silent schema drift is visible. */
+  /**
+   * Hash + record the MCP tool schema set so silent schema drift is
+   * visible — and store the (redacted) result itself in the header, so
+   * strict-replay can serve `listTools` without the live server.
+   */
   noteToolSchemas(tools: unknown): string {
-    const hash = sha256(canonical(prepare(tools, this.opts)));
-    this.opts = { ...this.opts, toolSchemasHash: hash };
+    const prepared = prepare(tools, this.opts);
+    const hash = sha256(canonical(prepared));
+    this.opts = { ...this.opts, toolSchemasHash: hash, toolSchemas: prepared };
     return hash;
+  }
+
+  /** Recorded listTools result from the baseline header, if present. */
+  baselineToolSchemas(): unknown {
+    return this.baselineHeader?.toolSchemas;
   }
 }
 
@@ -583,14 +696,19 @@ function usageOf(response: unknown): { usage?: { inputTokens?: number; outputTok
 
 type FetchFn = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
-const LLM_URL = /(chat\/completions|messages|generateContent|responses|completions)/;
+// Endpoint shapes, anchored to path segments: a REST URL that merely
+// contains "messages" (/api/messages-archive, /messages/123) is not an
+// LLM call and must pass through untouched. Gemini puts the method
+// after a colon (.../models/x:streamGenerateContent?alt=sse).
+const LLM_URL = /(?:^|[/:])(?:chat\/completions|completions|messages|responses|generateContent|streamGenerateContent)\/?(?:$|[?#])/;
 
 /**
  * Wrap fetch: LLM endpoints are recorded/replayed by request fingerprint.
- * Non-LLM requests pass through untouched. Streaming requests tee the
- * body (caller gets chunks as they arrive; recording happens on the
- * other branch) and replay with the recorded chunk boundaries.
- * Non-streaming replay synthesizes the recorded JSON.
+ * Non-LLM requests pass through untouched. Streaming requests pull
+ * through (caller gets chunks as they arrive; recording happens on
+ * consumption) and replay with the recorded chunk boundaries.
+ * Non-streaming replay returns the recorded status/headers/body —
+ * JSON payloads re-serialized, non-JSON bodies byte-for-byte.
  */
 export function wrapFetch(recorder: FlightRecorder, fetchFn: FetchFn): FetchFn {
   return async (input, init) => {
@@ -600,10 +718,24 @@ export function wrapFetch(recorder: FlightRecorder, fetchFn: FetchFn): FetchFn {
     const rawBody = init?.body ?? (input instanceof Request ? await input.clone().text() : null);
     if (typeof rawBody === "string" && rawBody) {
       try { body = JSON.parse(rawBody); } catch { body = rawBody; }
+    } else if (rawBody instanceof URLSearchParams) {
+      body = rawBody.toString();
+    } else if (rawBody !== null && rawBody !== undefined && rawBody !== "") {
+      // FormData/Blob/ArrayBuffer bodies cannot be fingerprinted as
+      // JSON; recording them as null would make distinct calls collide
+      // and replay each other's responses. Fail loud, before any live
+      // call, instead of silently mis-recording.
+      throw new Error(
+        "[forkpoint] wrapFetch cannot record a non-string request body " +
+        `(${rawBody.constructor?.name ?? typeof rawBody}) for an LLM endpoint; ` +
+        "send a JSON string body, or record this call with recorder.llm()/tool() explicitly");
     }
     const headers = relevantHeaders(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-    const request = { url: stripQuery(url), method: init?.method ?? "POST", headers, body };
-    const streaming = (body as { stream?: boolean } | null)?.stream === true;
+    const method = init?.method ?? (input instanceof Request ? input.method : "POST");
+    const request = { url: stripQuery(url), method, headers, body };
+    // Gemini streams via :streamGenerateContent?alt=sse, not body.stream.
+    const streaming = (body as { stream?: boolean } | null)?.stream === true ||
+      /:streamGenerateContent(?:$|[?#])/.test(url) || /[?&]alt=sse(?:&|$)/.test(url);
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
 
     if (streaming) {
@@ -613,22 +745,43 @@ export function wrapFetch(recorder: FlightRecorder, fetchFn: FetchFn): FetchFn {
     const recorded = await recorder.llm(request, async () => {
       const res = await fetchFn(input, init);
       const text = await res.clone().text();
-      return { status: res.status, payload: parseMaybeJson(text), __live: res } as unknown;
+      return {
+        status: res.status,
+        headers: replayHeaders(res.headers, true),
+        payload: parseMaybeJson(text),
+        __live: res,
+      } as unknown;
     });
 
-    const rec = recorded as { status?: number; payload?: unknown; __live?: Response };
+    const rec = recorded as {
+      status?: number; headers?: Record<string, string>; payload?: unknown; __live?: Response;
+    };
     if (rec.__live instanceof Response) return rec.__live;
+    const status = rec.status ?? 200;
+    const replayHdrs = { ...(rec.headers ?? {}) };
+    // 204/205/304 must not carry a body; Response() throws otherwise.
+    if (status === 204 || status === 205 || status === 304) {
+      return new Response(null, { status, headers: replayHdrs });
+    }
+    if (typeof rec.payload === "string") {
+      // Non-JSON body recorded verbatim; do not JSON-quote it on replay.
+      return new Response(rec.payload, {
+        status, headers: { "content-type": "text/plain", ...replayHdrs },
+      });
+    }
     return new Response(JSON.stringify(rec.payload ?? null), {
-      status: rec.status ?? 200, headers: { "content-type": "application/json" },
+      status, headers: { "content-type": "application/json", ...replayHdrs },
     });
   };
 }
 
 /** Response headers worth replaying; credentials/cookies never stored. */
-function replayHeaders(headers?: Headers): Record<string, string> {
+function replayHeaders(headers?: Headers, includeContentType = false): Record<string, string> {
   const out: Record<string, string> = {};
   if (!headers) return out;
-  for (const k of ["x-request-id", "request-id", "anthropic-ratelimit-requests-remaining"]) {
+  const keys = ["x-request-id", "request-id", "anthropic-ratelimit-requests-remaining",
+    ...(includeContentType ? ["content-type"] : [])];
+  for (const k of keys) {
     const v = headers.get(k);
     if (v) out[k] = v;
   }
@@ -646,7 +799,7 @@ function asRecord(value: unknown): Record<string, unknown> {
 }
 
 interface RecordedStreamPayload {
-  sse?: { content: string; chunks: number; toolInputJson?: string };
+  sse?: { content: string; chunks: number; toolInputJson?: string; toolCalls?: unknown[] };
   raw?: string;
   chunks?: string[];
   chunkDelaysMs?: number[];
@@ -718,7 +871,8 @@ function synthesizeChunks(
   payload: RecordedStreamPayload,
   request: { url: string; headers?: Record<string, string>; body?: unknown },
 ): string[] {
-  if (payload.sse?.toolInputJson !== undefined) {
+  if (payload.sse?.toolInputJson !== undefined ||
+      (Array.isArray(payload.sse?.toolCalls) && payload.sse.toolCalls.length > 0)) {
     throw new Error(
       "legacy cassette recorded tool-call input but no stream chunks; " +
       "refusing to synthesize a text-only stream that would silently drop the tool call");
@@ -799,17 +953,42 @@ export function wrapMcpClient<T extends McpClientLike>(
       (client.callTool as (...a: unknown[]) => Promise<unknown>)(...args),
       opts.identity?.(name, toolArgs ?? {}) ?? {});
   };
-  const listTools = client.listTools
+  const listTools = client.listTools || recorder.mode === "strict-replay"
     ? async (...args: unknown[]) => {
+        if (recorder.mode === "strict-replay") {
+          // Zero-network contract: serve the recorded schema set, or
+          // fail closed. Legacy cassettes carry only the hash — going
+          // live silently would break reproducibility exactly when CI
+          // is offline, which is when strict-replay matters most.
+          const recorded = recorder.baselineToolSchemas();
+          if (recorded === undefined) {
+            throw new Error(
+              "[forkpoint] strict-replay listTools: baseline cassette has no recorded tool schemas " +
+              "(only a hash, or none); refusing to call the live server. " +
+              "Re-record with this version so listTools is captured, or skip listTools in replay.");
+          }
+          return structuredClone(recorded);
+        }
         const tools = await (client.listTools as (...a: unknown[]) => Promise<unknown>)(...args);
         recorder.noteToolSchemas(tools);
         return tools;
       }
     : undefined;
+  // Other MCP read surfaces are not recorded, so in strict-replay they
+  // must fail closed rather than quietly touching the live server.
+  const FROZEN_READS = new Set(["listResources", "listPrompts", "readResource", "getPrompt"]);
   return new Proxy(client, {
     get(target, prop, receiver) {
       if (prop === "callTool") return callTool;
       if (prop === "listTools" && listTools) return listTools;
+      if (recorder.mode === "strict-replay" && typeof prop === "string" && FROZEN_READS.has(prop)) {
+        return async () => {
+          throw new Error(
+            `[forkpoint] strict-replay: MCP ${prop} is not recorded in the cassette; ` +
+            "refusing to call the live server (zero-network contract). " +
+            "Record it via recorder.tool() explicitly if the agent needs it in replay.");
+        };
+      }
       const value = Reflect.get(target, prop, receiver);
       return typeof value === "function" ? value.bind(target) : value;
     },
