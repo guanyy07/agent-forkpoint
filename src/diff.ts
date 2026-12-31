@@ -198,7 +198,10 @@ export function diffTraces(a: Trace, b: Trace, opts: DiffOptions = {}): TraceDif
     // Event status (ok vs aborted vs error) IS drift.
     const semA = semanticResponse(ea.response), semB = semanticResponse(eb.response);
     const resSame = ea.status === eb.status && canonical(semA) === canonical(semB);
-    const status: DiffStatus = !reqSame ? "arg-drift"
+    // A paired step that changed tool/model identity is drift even when
+    // args happen to match (read_file -> delete_file with same {path}).
+    const labelSame = label(ea) === label(eb);
+    const status: DiffStatus = !labelSame || !reqSame ? "arg-drift"
       : !resSame ? "output-drift"
       : reordered.has(x) ? "order-drift" : "same";
     entries.push({
@@ -206,9 +209,11 @@ export function diffTraces(a: Trace, b: Trace, opts: DiffOptions = {}): TraceDif
       severity: status === "same" ? "info" : status === "order-drift" ? "warn" : (isWrite(ea) || isWrite(eb)) ? "fatal" : "warn",
       label: label(ea), aIndex: x, bIndex: y, downstream: false,
       ...(status === "arg-drift" || status === "output-drift"
-        ? { differingPaths: ea.status !== eb.status && reqSame
-            ? ["status"]
-            : differingPaths(reqSame ? semA : ea.request, reqSame ? semB : eb.request) }
+        ? { differingPaths: !labelSame
+            ? ["tool"]
+            : ea.status !== eb.status && reqSame
+              ? ["status"]
+              : differingPaths(reqSame ? semA : ea.request, reqSame ? semB : eb.request) }
         : {}),
     });
   }

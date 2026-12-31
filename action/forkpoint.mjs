@@ -240,7 +240,8 @@ function diffTraces(a, b, opts = {}) {
     const reqSame = canonical(ea.request) === canonical(eb.request);
     const semA = semanticResponse(ea.response), semB = semanticResponse(eb.response);
     const resSame = ea.status === eb.status && canonical(semA) === canonical(semB);
-    const status = !reqSame ? "arg-drift" : !resSame ? "output-drift" : reordered.has(x) ? "order-drift" : "same";
+    const labelSame = label(ea) === label(eb);
+    const status = !labelSame || !reqSame ? "arg-drift" : !resSame ? "output-drift" : reordered.has(x) ? "order-drift" : "same";
     entries.push({
       status,
       severity: status === "same" ? "info" : status === "order-drift" ? "warn" : isWrite(ea) || isWrite(eb) ? "fatal" : "warn",
@@ -248,7 +249,7 @@ function diffTraces(a, b, opts = {}) {
       aIndex: x,
       bIndex: y,
       downstream: false,
-      ...status === "arg-drift" || status === "output-drift" ? { differingPaths: ea.status !== eb.status && reqSame ? ["status"] : differingPaths(reqSame ? semA : ea.request, reqSame ? semB : eb.request) } : {}
+      ...status === "arg-drift" || status === "output-drift" ? { differingPaths: !labelSame ? ["tool"] : ea.status !== eb.status && reqSame ? ["status"] : differingPaths(reqSame ? semA : ea.request, reqSame ? semB : eb.request) } : {}
     });
   }
   a.events.forEach((e, i) => {
