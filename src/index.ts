@@ -13,3 +13,5 @@ export type { GitFingerprint } from "./git.js";
 export { canonical, fingerprint, redactValue, stripNoise, prepare, aggregateSSE, scanSecrets, scanSecretKeys } from "./normalize.js";
 export type { SseAggregate, SseToolCall } from "./normalize.js";
 export type { Trace, TraceEvent, TraceHeader, RecorderOptions, RecorderInterceptor, CallOptions, Mode, EventKind, EventStatus } from "./types.js";
+export { traceToOtlp } from "./otel.js";
+export type { OtelExportOptions } from "./otel.js";

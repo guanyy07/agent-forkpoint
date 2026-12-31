@@ -5,6 +5,7 @@ import { diffHtml, diffMarkdown, diffReport, diffTraces, firstDivergence, format
 import { inspectTrace, verifyTraceText } from "./inspect.js";
 import { atomicWriteFile, migrateTrace, readTrace, serializeTrace } from "./store.js";
 import { matrixHtml, matrixMarkdown, matrixReport } from "./matrix.js";
+import { traceToOtlp } from "./otel.js";
 
 /** Kept in sync with package.json by test/cli-interface.test.ts (the
  * bundled Action has no package.json beside it to read at runtime). */
@@ -29,6 +30,10 @@ Usage:
   forkpoint migrate <trace.jsonl> [out.jsonl]   Upgrade a v1 cassette to schema v2 (default: in place)
   forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--html <out.html>] [--fail-on never|warn|fatal]
                                                 Multi-variant verdict table (warn-only unless --fail-on)
+  forkpoint export-otel <trace.jsonl> [--service <name>] [--out <file.otlp.json>]
+                                                Export as OTLP/JSON spans (GenAI core
+                                                attributes) for an OTel Collector;
+                                                stdout when --out is omitted
 
   forkpoint --version                    Print version
   forkpoint <command> --help             Show this help
@@ -49,6 +54,7 @@ const ALLOWED_FLAGS: Record<string, { bool: string[]; value: string[] }> = {
   accept: { bool: ["--allow-secrets"], value: [] },
   migrate: { bool: [], value: [] },
   matrix: { bool: ["--json"], value: ["--fail-on", "--html"] },
+  "export-otel": { bool: [], value: ["--service", "--out"] },
 };
 
 function sameFile(a: string, b: string): boolean {
@@ -252,6 +258,17 @@ function main(argv: string[]): void {
         : failOn === "fatal" ? rows.some((r) => r.verdict === "fatal-drift")
         : false;
       process.exit(bad ? 1 : 0);
+    } else if (cmd === "export-otel") {
+      arity(1, "forkpoint export-otel <trace.jsonl>");
+      const path = positional[0]!;
+      const payload = JSON.stringify(
+        traceToOtlp(readTrace(path), flag("--service") ? { serviceName: flag("--service")! } : {}), null, 2) + "\n";
+      const out = flag("--out");
+      if (out) {
+        if (sameFile(out, path)) fail("--out must not overwrite the input trace");
+        atomicWriteFile(out, payload);
+        console.error(`OTLP/JSON written to ${out} (POST it to a Collector's /v1/traces)`);
+      } else process.stdout.write(payload);
     } else {
       const near = suggest(cmd!, Object.keys(ALLOWED_FLAGS));
       fail(`unknown command "${cmd}"${near ? ` (did you mean "${near}"?)` : ""}\n\n${HELP}`);

@@ -5,6 +5,22 @@
 Post-0.4.0 work (Roadmap Phase 6 hardening and the inspect/verify/report
 APIs below) ships in 0.5.0; the published 0.4.0 predates it.
 
+- OpenTelemetry bridge: `forkpoint export-otel <trace.jsonl>
+  [--service <name>] [--out <file>]` (library: `traceToOtlp`) converts
+  a cassette to OTLP/JSON spans for an OTel Collector — root
+  `agent.run` span, one scope span per `parentId`, one CLIENT span per
+  event with the stable GenAI core attributes
+  (`gen_ai.operation.name`, `gen_ai.request.model`,
+  `gen_ai.usage.input_tokens`/`output_tokens`, `gen_ai.tool.name`) plus
+  `forkpoint.*` facts (seq, match key, replayed, attempt, parallel
+  group). Request/response bodies are never exported; the match key
+  joins a span back to the cassette. Cassettes store durations, not
+  wall-clock starts, so spans are laid out sequentially from
+  `createdAt` and the root span says so
+  (`forkpoint.timing="synthetic-sequential"`) instead of faking a
+  measured waterfall. Span/trace ids are deterministic hashes, so
+  re-exporting the same cassette is idempotent.
+
 - Library `writeTrace` now writes atomically (temp + fsync + rename;
   symlinks and permission bits preserved), sharing the CLI's
   accept/migrate/--html implementation instead of truncating the

@@ -1028,6 +1028,125 @@ apply();
 `;
 }
 
+// src/otel.ts
+var attrs = (entries) => entries.filter(([, v]) => v !== void 0).map(([key, v]) => ({
+  key,
+  value: typeof v === "string" ? { stringValue: v } : typeof v === "boolean" ? { boolValue: v } : { intValue: String(Math.trunc(v)) }
+}));
+function hexId(seed, chars) {
+  const hex = sha256(seed).slice(0, chars);
+  return /^0+$/.test(hex) ? `${hex.slice(0, -1)}1` : hex;
+}
+var OPERATION = {
+  llm: "chat",
+  mcp: "execute_tool",
+  http: "http"
+};
+function spanName(e) {
+  if (e.kind === "mcp") return `execute_tool ${e.tool ?? "unknown"}`;
+  if (e.kind === "llm") return `chat ${e.model ?? "unknown"}`;
+  return "http";
+}
+function traceToOtlp(trace, opts = {}) {
+  const traceId = hexId(`trace:${trace.header.traceId}`, 32);
+  const rootId = hexId(`root:${trace.header.traceId}`, 16);
+  const baseMs = Date.parse(trace.header.createdAt);
+  const base = Number.isFinite(baseMs) ? baseMs : 0;
+  const nano = (ms) => String(BigInt(Math.round(ms)) * 1000000n);
+  const ordered = [...trace.events].sort(
+    (a, b) => (a.startSeq ?? a.seq) - (b.startSeq ?? b.seq)
+  );
+  let cursor = base;
+  const placed = ordered.map((e) => {
+    const start = cursor;
+    const duration = Number.isFinite(e.durationMs) ? Math.max(0, e.durationMs) : 0;
+    cursor = start + duration;
+    return { e, start, end: cursor };
+  });
+  const scopeIds = /* @__PURE__ */ new Map();
+  for (const { e } of placed)
+    if (e.parentId !== void 0 && !scopeIds.has(e.parentId))
+      scopeIds.set(e.parentId, hexId(`scope:${trace.header.traceId}:${e.parentId}`, 16));
+  const spans = [{
+    traceId,
+    spanId: rootId,
+    name: "agent.run",
+    kind: 1,
+    // INTERNAL
+    startTimeUnixNano: nano(base),
+    endTimeUnixNano: nano(Math.max(cursor, base)),
+    attributes: attrs([
+      ["forkpoint.trace_id", trace.header.traceId],
+      ["forkpoint.schema_version", trace.header.schemaVersion],
+      ["forkpoint.event_count", trace.events.length],
+      ["forkpoint.timing", "synthetic-sequential"],
+      ["forkpoint.git_sha", trace.header.gitSha],
+      ["forkpoint.system_prompt_hash", trace.header.systemPromptHash],
+      ["forkpoint.tool_schemas_hash", trace.header.toolSchemasHash]
+    ]),
+    status: { code: trace.events.some((e) => e.status === "error") ? 2 : 1 }
+  }];
+  for (const [parentId, spanId] of scopeIds) {
+    const children = placed.filter(({ e }) => e.parentId === parentId);
+    spans.push({
+      traceId,
+      spanId,
+      parentSpanId: rootId,
+      name: `scope ${parentId}`,
+      kind: 1,
+      startTimeUnixNano: nano(Math.min(...children.map((c) => c.start))),
+      endTimeUnixNano: nano(Math.max(...children.map((c) => c.end))),
+      attributes: attrs([["forkpoint.parent_id", parentId]]),
+      status: { code: children.some(({ e }) => e.status === "error") ? 2 : 1 }
+    });
+  }
+  for (const { e, start, end } of placed) {
+    spans.push({
+      traceId,
+      spanId: hexId(`event:${trace.header.traceId}:${e.startSeq ?? e.seq}:${e.matchKey}:${e.occurrence}`, 16),
+      parentSpanId: (e.parentId !== void 0 ? scopeIds.get(e.parentId) : void 0) ?? rootId,
+      name: spanName(e),
+      kind: 3,
+      // CLIENT: the agent calling out to a model/tool
+      startTimeUnixNano: nano(start),
+      endTimeUnixNano: nano(end),
+      attributes: attrs([
+        ["gen_ai.operation.name", OPERATION[e.kind]],
+        ["gen_ai.request.model", e.model],
+        ["gen_ai.tool.name", e.tool],
+        ["gen_ai.usage.input_tokens", e.usage?.inputTokens],
+        ["gen_ai.usage.output_tokens", e.usage?.outputTokens],
+        ["forkpoint.kind", e.kind],
+        ["forkpoint.seq", e.seq],
+        ["forkpoint.start_seq", e.startSeq],
+        ["forkpoint.end_seq", e.endSeq],
+        ["forkpoint.match_key", e.matchKey],
+        ["forkpoint.occurrence", e.occurrence],
+        ["forkpoint.call_id", e.callId],
+        ["forkpoint.attempt", e.attempt],
+        ["forkpoint.parallel_group_id", e.parallelGroupId],
+        ["forkpoint.replayed", e.replayed],
+        ["forkpoint.status", e.status]
+      ]),
+      status: e.status === "ok" ? { code: 1 } : { code: 2, message: e.status }
+    });
+  }
+  return {
+    resourceSpans: [{
+      resource: {
+        attributes: attrs([
+          ["service.name", opts.serviceName ?? "agent-forkpoint"],
+          ["telemetry.sdk.name", "agent-forkpoint"]
+        ])
+      },
+      scopeSpans: [{
+        scope: { name: "agent-forkpoint" },
+        spans
+      }]
+    }]
+  };
+}
+
 // src/cli.ts
 var VERSION = "0.5.0";
 var HELP = `forkpoint \u2014 Pin the tools. Catch the exact turn your agent changed its mind.
@@ -1049,6 +1168,10 @@ Usage:
   forkpoint migrate <trace.jsonl> [out.jsonl]   Upgrade a v1 cassette to schema v2 (default: in place)
   forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--html <out.html>] [--fail-on never|warn|fatal]
                                                 Multi-variant verdict table (warn-only unless --fail-on)
+  forkpoint export-otel <trace.jsonl> [--service <name>] [--out <file.otlp.json>]
+                                                Export as OTLP/JSON spans (GenAI core
+                                                attributes) for an OTel Collector;
+                                                stdout when --out is omitted
 
   forkpoint --version                    Print version
   forkpoint <command> --help             Show this help
@@ -1066,7 +1189,8 @@ var ALLOWED_FLAGS = {
   verify: { bool: [], value: [] },
   accept: { bool: ["--allow-secrets"], value: [] },
   migrate: { bool: [], value: [] },
-  matrix: { bool: ["--json"], value: ["--fail-on", "--html"] }
+  matrix: { bool: ["--json"], value: ["--fail-on", "--html"] },
+  "export-otel": { bool: [], value: ["--service", "--out"] }
 };
 function sameFile(a, b) {
   const ra = existsSync(a) ? realpathSync2(a) : resolve2(a);
@@ -1273,6 +1397,20 @@ function main(argv) {
       else if (!matrixHtmlOut) process.stdout.write(matrixMarkdown(rows, basePath));
       const bad = failOn === "warn" ? rows.some((r) => r.verdict !== "identical") : failOn === "fatal" ? rows.some((r) => r.verdict === "fatal-drift") : false;
       process.exit(bad ? 1 : 0);
+    } else if (cmd === "export-otel") {
+      arity(1, "forkpoint export-otel <trace.jsonl>");
+      const path = positional[0];
+      const payload = JSON.stringify(
+        traceToOtlp(readTrace(path), flag("--service") ? { serviceName: flag("--service") } : {}),
+        null,
+        2
+      ) + "\n";
+      const out = flag("--out");
+      if (out) {
+        if (sameFile(out, path)) fail("--out must not overwrite the input trace");
+        atomicWriteFile(out, payload);
+        console.error(`OTLP/JSON written to ${out} (POST it to a Collector's /v1/traces)`);
+      } else process.stdout.write(payload);
     } else {
       const near = suggest(cmd, Object.keys(ALLOWED_FLAGS));
       fail(`unknown command "${cmd}"${near ? ` (did you mean "${near}"?)` : ""}

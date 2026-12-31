@@ -285,6 +285,27 @@ Schema **v1** cassettes (completion-order `seq`, no identity) still read
 and replay; `forkpoint migrate <trace.jsonl>` upgrades them with the seq
 semantics annotated, never silently redefined.
 
+## Export to OpenTelemetry
+
+Already running Jaeger/Tempo/Honeycomb? Send a cassette there instead of
+keeping it in forkpoint-only reports:
+
+```sh
+npx agent-forkpoint export-otel traces/baseline.jsonl --service my-agent --out trace.otlp.json
+curl -X POST -H 'Content-Type: application/json' --data @trace.otlp.json http://localhost:4318/v1/traces
+```
+
+You get a root `agent.run` span, a scope span per `parentId`, and one
+CLIENT span per event carrying the stable GenAI core attributes
+(`gen_ai.operation.name`, `gen_ai.request.model`, token usage,
+`gen_ai.tool.name`) plus `forkpoint.*` facts (seq, match key, replayed,
+attempt). Bodies are never exported — the match key joins a span back to
+the cassette. Cassettes store durations, not wall-clock starts, so spans
+are laid out sequentially from `createdAt` and the root span is labelled
+`forkpoint.timing="synthetic-sequential"`: durations are real, the
+waterfall shape is not measured concurrency. Ids are deterministic, so
+re-exporting the same cassette is idempotent. Library: `traceToOtlp`.
+
 ## Limitations (honest list)
 
 - Concurrent identical calls **without** `callId` match by start
