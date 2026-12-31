@@ -2,6 +2,13 @@
 
 ## 0.4.0 — unreleased (Roadmap Phase 6 hardening)
 
+- Library `writeTrace` now writes atomically (temp + fsync + rename;
+  symlinks and permission bits preserved), sharing the CLI's
+  accept/migrate/--html implementation instead of truncating the
+  destination in place, and creates parent directories as needed —
+  the README quickstart's `writeTrace("traces/baseline.jsonl", ...)`
+  works in a fresh checkout and an interrupted write leaves the
+  previous baseline intact.
 - CLI interface/stability pass: `forkpoint --version`/`-v` and
   `<command> --help` exit 0; typo'd flags/commands get a
   "did you mean …?" suggestion (still exit 2 — a typo never weakens

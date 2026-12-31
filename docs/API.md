@@ -31,7 +31,10 @@ listed here is internal and may change in any release.
   forever; writers emit v2. `seq` semantics are versioned, never
   redefined in place (see `TraceHeader`).
 - `parseTrace(text, opts?)`, `serializeTrace`, `readTrace`, `writeTrace`,
-  `migrateTrace`, `TraceWriter`.
+  `migrateTrace`, `TraceWriter`. `writeTrace` writes atomically (temp +
+  fsync + rename; symlinks and permission bits preserved, same as the
+  CLI writes below) and creates parent directories as needed, so an
+  interrupted write never truncates the previous baseline.
 - `ParseTraceOptions` ceilings (`maxEvents`, `maxLineBytes`,
   `maxTotalBytes`) may be *raised* in minor releases, never lowered
   below the 0.4.0 defaults (1M events / 16 MiB line / 256 MiB total)

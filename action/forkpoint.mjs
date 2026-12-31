@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 
 // src/cli.ts
-import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync as readFileSync2, realpathSync, renameSync, statSync as statSync2, unlinkSync, writeSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
-import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync as readFileSync2, realpathSync as realpathSync2 } from "node:fs";
+import { resolve as resolve2 } from "node:path";
 
 // src/normalize.ts
 import { createHash } from "node:crypto";
@@ -174,7 +173,24 @@ function scanSecretKeys(value) {
 }
 
 // src/store.ts
-import { readFileSync, writeFileSync, appendFileSync, statSync } from "node:fs";
+import {
+  appendFileSync,
+  chmodSync,
+  closeSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync
+} from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { randomBytes } from "node:crypto";
 function serializeTrace(trace) {
   const events = [...trace.events].sort((x, y) => x.seq - y.seq);
   return [JSON.stringify(trace.header), ...events.map((e) => JSON.stringify(e))].join("\n") + "\n";
@@ -280,6 +296,42 @@ function migrateTrace(trace) {
     header: { ...trace.header, schemaVersion: 2, seqSemantics: "completion" },
     events: trace.events.map((e) => ({ ...e, endSeq: e.endSeq ?? e.seq }))
   };
+}
+function atomicWriteFile(path, data, opts = {}) {
+  let target = path;
+  try {
+    if (lstatSync(path).isSymbolicLink()) target = realpathSync(path);
+  } catch {
+  }
+  const dir = dirname(resolve(target));
+  if (opts.createParents) mkdirSync(dir, { recursive: true });
+  const tmp = join(dir, `.${basename(target)}.forkpoint-tmp-${process.pid}-${randomBytes(4).toString("hex")}`);
+  let fd;
+  try {
+    fd = openSync(tmp, "wx", 438);
+    const buf = typeof data === "string" ? Buffer.from(data, "utf8") : data;
+    for (let off = 0; off < buf.length; ) off += writeSync(fd, buf, off, buf.length - off);
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = void 0;
+    try {
+      chmodSync(tmp, statSync(target).mode & 511);
+    } catch {
+    }
+    renameSync(tmp, target);
+  } catch (err) {
+    if (fd !== void 0) {
+      try {
+        closeSync(fd);
+      } catch {
+      }
+    }
+    try {
+      unlinkSync(tmp);
+    } catch {
+    }
+    throw err;
+  }
 }
 function readTrace(path, opts = {}) {
   const maxTotalBytes = opts.maxTotalBytes ?? 256 * 1024 * 1024;
@@ -1017,47 +1069,12 @@ var ALLOWED_FLAGS = {
   matrix: { bool: ["--json"], value: ["--fail-on", "--html"] }
 };
 function sameFile(a, b) {
-  const ra = existsSync(a) ? realpathSync(a) : resolve(a);
-  const rb = existsSync(b) ? realpathSync(b) : resolve(b);
+  const ra = existsSync(a) ? realpathSync2(a) : resolve2(a);
+  const rb = existsSync(b) ? realpathSync2(b) : resolve2(b);
   return ra === rb;
 }
 function termSafe(s) {
   return s.replace(/[\u0000-\u001f\u007f-\u009f]/g, "?");
-}
-function atomicWriteFile(path, data) {
-  let target = path;
-  try {
-    if (lstatSync(path).isSymbolicLink()) target = realpathSync(path);
-  } catch {
-  }
-  const dir = dirname(resolve(target));
-  const tmp = join(dir, `.${basename(target)}.forkpoint-tmp-${process.pid}-${randomBytes(4).toString("hex")}`);
-  let fd;
-  try {
-    fd = openSync(tmp, "wx", 438);
-    const buf = typeof data === "string" ? Buffer.from(data, "utf8") : data;
-    for (let off = 0; off < buf.length; ) off += writeSync(fd, buf, off, buf.length - off);
-    fsyncSync(fd);
-    closeSync(fd);
-    fd = void 0;
-    try {
-      chmodSync(tmp, statSync2(target).mode & 511);
-    } catch {
-    }
-    renameSync(tmp, target);
-  } catch (err) {
-    if (fd !== void 0) {
-      try {
-        closeSync(fd);
-      } catch {
-      }
-    }
-    try {
-      unlinkSync(tmp);
-    } catch {
-    }
-    throw err;
-  }
 }
 function suggest(input, candidates) {
   const dist = (a, b) => {

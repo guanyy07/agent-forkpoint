@@ -1,10 +1,9 @@
 #!/usr/bin/env node
-import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
-import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
 import { diffHtml, diffMarkdown, diffReport, diffTraces, firstDivergence, formatFirstDivergence } from "./diff.js";
 import { inspectTrace, verifyTraceText } from "./inspect.js";
-import { migrateTrace, readTrace, serializeTrace } from "./store.js";
+import { atomicWriteFile, migrateTrace, readTrace, serializeTrace } from "./store.js";
 import { matrixHtml, matrixMarkdown, matrixReport } from "./matrix.js";
 
 /** Kept in sync with package.json by test/cli-interface.test.ts (the
@@ -61,36 +60,6 @@ function sameFile(a: string, b: string): boolean {
 /** Cassette-controlled strings must not inject terminal escapes into CI logs. */
 function termSafe(s: string): string {
   return s.replace(/[\u0000-\u001f\u007f-\u009f]/g, "?");
-}
-
-/**
- * Crash-safe write: temp file in the destination directory + fsync +
- * atomic rename, so an interrupted accept/migrate/--html can never
- * leave a half-written baseline or report behind. A symlinked
- * destination stays a symlink (we write through to its target, like
- * copyFileSync did) and existing permission bits are preserved.
- */
-function atomicWriteFile(path: string, data: string | Buffer): void {
-  let target = path;
-  try {
-    if (lstatSync(path).isSymbolicLink()) target = realpathSync(path);
-  } catch { /* destination does not exist yet */ }
-  const dir = dirname(resolve(target));
-  const tmp = join(dir, `.${basename(target)}.forkpoint-tmp-${process.pid}-${randomBytes(4).toString("hex")}`);
-  let fd: number | undefined;
-  try {
-    fd = openSync(tmp, "wx", 0o666);
-    const buf = typeof data === "string" ? Buffer.from(data, "utf8") : data;
-    for (let off = 0; off < buf.length;) off += writeSync(fd, buf, off, buf.length - off);
-    fsyncSync(fd);
-    closeSync(fd); fd = undefined;
-    try { chmodSync(tmp, statSync(target).mode & 0o777); } catch { /* new file: keep default mode */ }
-    renameSync(tmp, target);
-  } catch (err) {
-    if (fd !== undefined) { try { closeSync(fd); } catch { /* already closed */ } }
-    try { unlinkSync(tmp); } catch { /* tmp never created */ }
-    throw err;
-  }
 }
 
 /** Closest candidate within edit distance 2, for typo suggestions. */

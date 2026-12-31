@@ -1,4 +1,10 @@
-import { readFileSync, writeFileSync, appendFileSync, statSync } from "node:fs";
+import {
+  appendFileSync, chmodSync, closeSync, fsyncSync, lstatSync, mkdirSync,
+  openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync,
+  writeFileSync, writeSync,
+} from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { randomBytes } from "node:crypto";
 import type { Trace, TraceEvent, TraceHeader } from "./types.js";
 
 export function serializeTrace(trace: Trace): string {
@@ -152,8 +158,51 @@ export function migrateTrace(trace: Trace): Trace {
   };
 }
 
+/**
+ * Crash-safe write: temp file in the destination directory + fsync +
+ * atomic rename, so an interrupted write can never leave a half-written
+ * baseline or report behind. A symlinked destination stays a symlink
+ * (we write through to its target) and existing permission bits are
+ * preserved. Internal: shared by writeTrace and the CLI's
+ * accept/migrate/--html writes; not part of the public API surface.
+ */
+export function atomicWriteFile(
+  path: string,
+  data: string | Buffer,
+  opts: { createParents?: boolean } = {},
+): void {
+  let target = path;
+  try {
+    if (lstatSync(path).isSymbolicLink()) target = realpathSync(path);
+  } catch { /* destination does not exist yet */ }
+  const dir = dirname(resolve(target));
+  if (opts.createParents) mkdirSync(dir, { recursive: true });
+  const tmp = join(dir, `.${basename(target)}.forkpoint-tmp-${process.pid}-${randomBytes(4).toString("hex")}`);
+  let fd: number | undefined;
+  try {
+    fd = openSync(tmp, "wx", 0o666);
+    const buf = typeof data === "string" ? Buffer.from(data, "utf8") : data;
+    for (let off = 0; off < buf.length;) off += writeSync(fd, buf, off, buf.length - off);
+    fsyncSync(fd);
+    closeSync(fd); fd = undefined;
+    try { chmodSync(tmp, statSync(target).mode & 0o777); } catch { /* new file: keep default mode */ }
+    renameSync(tmp, target);
+  } catch (err) {
+    if (fd !== undefined) { try { closeSync(fd); } catch { /* already closed */ } }
+    try { unlinkSync(tmp); } catch { /* tmp never created */ }
+    throw err;
+  }
+}
+
+/**
+ * Write a cassette atomically (temp + fsync + rename; symlinks and
+ * permission bits preserved), creating parent directories as needed —
+ * the README quickstart's `writeTrace("traces/baseline.jsonl", ...)`
+ * works in a fresh checkout, and an interrupted write leaves the
+ * previous baseline intact instead of a truncated one.
+ */
 export function writeTrace(path: string, trace: Trace): void {
-  writeFileSync(path, serializeTrace(trace));
+  atomicWriteFile(path, serializeTrace(trace), { createParents: true });
 }
 
 export function readTrace(path: string, opts: ParseTraceOptions = {}): Trace {
