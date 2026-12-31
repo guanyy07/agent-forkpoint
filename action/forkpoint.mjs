@@ -1029,7 +1029,7 @@ apply();
 }
 
 // src/cli.ts
-var VERSION = "0.4.0";
+var VERSION = "0.5.0";
 var HELP = `forkpoint \u2014 Pin the tools. Catch the exact turn your agent changed its mind.
 
 Usage:
