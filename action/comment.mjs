@@ -71,7 +71,11 @@ async function main() {
     const res = await fetch(`${api}/repos/${repo}/issues/${pr}/comments?per_page=100&page=${page}`, { headers });
     if (!res.ok) throw new Error(`list comments failed: ${res.status} ${await res.text()}`);
     const comments = await res.json();
-    existingId = comments.find((c) => typeof c.body === "string" && c.body.includes(MARKER))?.id;
+    // Author check matters: anyone can paste the marker into their own
+    // comment; we must only ever edit our own bot comment.
+    const author = process.env.FORKPOINT_COMMENT_AUTHOR ?? "github-actions[bot]";
+    existingId = comments.find((c) => c.user?.login === author &&
+      typeof c.body === "string" && c.body.includes(MARKER))?.id;
     if (comments.length < 100) break;
   }
   const url = existingId

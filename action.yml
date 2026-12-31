@@ -56,7 +56,7 @@ runs:
           --md --fail-on "$FAIL_ON" > "$RUNNER_TEMP/forkpoint-diff.md" 2> "$RUNNER_TEMP/forkpoint-err.txt"
         code=$?
         set -e
-        cat "$RUNNER_TEMP/forkpoint-diff.md" >> "$GITHUB_STEP_SUMMARY"
+        head -c 900000 "$RUNNER_TEMP/forkpoint-diff.md" >> "$GITHUB_STEP_SUMMARY"  # summary limit is 1MB
         if [ -s "$RUNNER_TEMP/forkpoint-err.txt" ]; then
           cat "$RUNNER_TEMP/forkpoint-err.txt" >&2
         fi
@@ -76,7 +76,11 @@ runs:
       env:
         FORKPOINT_MARKDOWN_FILE: ${{ runner.temp }}/forkpoint-diff.md
         FORKPOINT_TOKEN: ${{ inputs.token }}
-      run: node "$GITHUB_ACTION_PATH/action/comment.mjs"
+      run: |
+        # Commenting must never fail the job (fork PRs, permissions, API
+        # hiccups): the summary already carries the diff.
+        node "$GITHUB_ACTION_PATH/action/comment.mjs" || \
+          echo "::warning::PR comment failed; diff is in the step summary."
 
     - name: Enforce verdict
       shell: bash
