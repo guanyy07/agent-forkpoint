@@ -28,7 +28,7 @@ boundary, never tested against real SDKs, no GitHub Action, not published.
 
 ---
 
-## Phase 1 — Prove it against reality (v0.2) 🚧
+## Phase 1 — Prove it against reality (v0.2) ✅
 
 Goal: the MVP survives contact with real SDKs and real CI. This phase is
 the difference between a demo and a tool someone can adopt.
@@ -80,18 +80,24 @@ with a real SDK, and gate a PR — without reading our source.
 
 ---
 
-## Phase 2 — Determinism under real agent shapes (v0.3) ⬜
+## Phase 2 — Determinism under real agent shapes (v0.3) 🚧
 
 Goal: remove the "serial, mostly non-streaming" caveat.
 
-### 2.1 Concurrency determinism
-- [ ] Parent-turn / tool-call-id bucketing: match within a turn, not global
-      occurrence order; parallel identical calls get stable identity.
-- [ ] Record interleavings explicitly (`parentSeq`, `callId`) in cassette
-      schema v2 with v1 read-compat.
-- [ ] Property tests: shuffled completion order ⇒ identical replay verdict.
-- Acceptance: parallel-tool-call agent (OpenAI `tool_calls` fan-out) records
-      and replays deterministically across 100 shuffled runs.
+### 2.1 Concurrency determinism ✅ (2026-12-31)
+- [x] Parent-turn / tool-call-id bucketing: explicit `callId` identity,
+      uniqueness scope `(parentId, callId, attempt)`, retries auto-increment
+      attempt; identity hit + arg drift fails closed. No auto-generated
+      callIds (they shift under retries/branches — design review).
+- [x] Record interleavings explicitly (`startSeq`/`endSeq`, `parentId`,
+      `parallelGroupId`) in cassette schema v2 with v1 read-compat;
+      `seq` semantics versioned, never redefined in place.
+- [x] Exact-occurrence replay (not completion queue order), incl. v1.
+- [x] Diff identity alignment + `order-drift`; reorder exempt only inside
+      explicitly marked parallel groups.
+- [x] Property tests: shuffled completion order ⇒ identical replay verdict.
+- Acceptance: parallel-tool-call agent records and replays deterministically
+      across 100 shuffled runs. ✅ (test/concurrency.test.ts)
 
 ### 2.2 Streaming fidelity
 - [ ] SSE tee recording: preserve TTFT and abort semantics; record chunk
@@ -102,10 +108,10 @@ Goal: remove the "serial, mostly non-streaming" caveat.
 - Acceptance: streaming smoke tests assert first-chunk latency is not
   blocked on full-body read.
 
-### 2.3 Cassette schema v2 + migration
-- [ ] Versioned header, `forkpoint migrate` v1→v2, forward-compat errors
+### 2.3 Cassette schema v2 + migration ✅ (2026-12-31, with 2.1)
+- [x] Versioned header, `forkpoint migrate` v1→v2, forward-compat errors
       that say what to upgrade instead of crashing cryptically.
-- Acceptance: v1 cassettes from Phase 1 still diff/replay in v0.3.
+- Acceptance: v1 cassettes from Phase 1 still diff/replay in v0.3. ✅
 
 ---
 

@@ -1,7 +1,7 @@
 import { canonical, differingPaths } from "./normalize.js";
 import type { Trace, TraceEvent } from "./types.js";
 
-export type DiffStatus = "same" | "arg-drift" | "output-drift" | "added" | "removed";
+export type DiffStatus = "same" | "arg-drift" | "output-drift" | "added" | "removed" | "order-drift";
 export type Severity = "fatal" | "warn" | "info";
 
 export interface DiffEntry {
@@ -30,6 +30,9 @@ function label(e: TraceEvent): string {
   return e.kind === "mcp" ? `mcp:${e.tool ?? "?"}` : `${e.kind}:${e.model ?? "?"}`;
 }
 function alignKey(e: TraceEvent): string { return label(e); }
+function identityKey(e: TraceEvent): string | null {
+  return e.callId === undefined ? null : `${e.parentId ?? ""}\0${e.callId}\0${e.attempt ?? 0}`;
+}
 
 /** LCS alignment over (kind, tool/model) — DeepSeek draft, hardened in review. */
 function lcsPairs(a: TraceEvent[], b: TraceEvent[]): Array<[number, number]> {
@@ -56,42 +59,104 @@ export function diffTraces(a: Trace, b: Trace, opts: { writeTools?: string[] } =
   const isWrite = (e: TraceEvent) =>
     e.kind === "mcp" && e.tool !== undefined &&
     ((opts.writeTools ?? []).includes(e.tool) || WRITE_HINT.test(e.tool));
-  const pairs = lcsPairs(a.events, b.events);
-  const pairedA = new Map(pairs);
-  const pairedB = new Map(pairs.map(([x, y]) => [y, x]));
-  const entries: DiffEntry[] = [];
 
-  let ai = 0, bi = 0;
-  const pushPair = (x: number, y: number) => {
+  // 1) Identity alignment first: (parentId, callId, attempt) pairs survive
+  //    initiation/completion reordering that label-LCS would misalign.
+  const pairs: Array<[number, number]> = [];
+  const pairedA = new Set<number>();
+  const pairedB = new Set<number>();
+  const bByIdentity = new Map<string, number[]>();
+  b.events.forEach((e, j) => {
+    const k = identityKey(e);
+    if (k !== null) {
+      const q = bByIdentity.get(k) ?? [];
+      q.push(j);
+      bByIdentity.set(k, q);
+    }
+  });
+  a.events.forEach((e, i) => {
+    const k = identityKey(e);
+    if (k === null) return;
+    const q = bByIdentity.get(k);
+    if (q && q.length > 0) {
+      const j = q.shift()!;
+      pairs.push([i, j]);
+      pairedA.add(i);
+      pairedB.add(j);
+    }
+  });
+  // 2) Remaining events align by label LCS over the unpaired subsequences.
+  const restA = a.events.map((e, i) => [e, i] as const).filter(([, i]) => !pairedA.has(i));
+  const restB = b.events.map((e, j) => [e, j] as const).filter(([, j]) => !pairedB.has(j));
+  for (const [x, y] of lcsPairs(restA.map(([e]) => e), restB.map(([e]) => e))) {
+    const i = restA[x]![1], j = restB[y]![1];
+    pairs.push([i, j]);
+    pairedA.add(i);
+    pairedB.add(j);
+  }
+  pairs.sort((p, q) => p[0] - q[0]);
+
+  // Order drift: matched pairs whose relative order flipped. Exempt only
+  // when both sides explicitly mark the pair as one unordered parallel
+  // group — sibling reordering is not blanket-exempt, because completion
+  // order can carry real side-effect semantics (write-then-read races).
+  const reordered = new Set<number>(); // baseline indices
+  for (let p = 0; p < pairs.length; p++) {
+    for (let q = p + 1; q < pairs.length; q++) {
+      const [ai, bi] = pairs[p]!, [aj, bj] = pairs[q]!;
+      if (bi < bj) continue; // same relative order
+      const ea1 = a.events[ai]!, ea2 = a.events[aj]!;
+      const eb1 = b.events[bi]!, eb2 = b.events[bj]!;
+      const exempt =
+        ea1.parallelGroupId !== undefined &&
+        ea1.parallelGroupId === ea2.parallelGroupId &&
+        eb1.parallelGroupId === ea1.parallelGroupId &&
+        eb2.parallelGroupId === ea1.parallelGroupId;
+      if (!exempt) { reordered.add(ai); reordered.add(aj); }
+    }
+  }
+
+  const entries: DiffEntry[] = [];
+  for (const [x, y] of pairs) {
     const ea = a.events[x]!, eb = b.events[y]!;
     const reqSame = canonical(ea.request) === canonical(eb.request);
     const resSame = canonical(ea.response) === canonical(eb.response);
-    const status: DiffStatus = !reqSame ? "arg-drift" : !resSame ? "output-drift" : "same";
+    const status: DiffStatus = !reqSame ? "arg-drift"
+      : !resSame ? "output-drift"
+      : reordered.has(x) ? "order-drift" : "same";
     entries.push({
       status,
-      severity: status === "same" ? "info" : isWrite(ea) ? "fatal" : "warn",
+      severity: status === "same" ? "info" : status === "order-drift" ? "warn" : isWrite(ea) ? "fatal" : "warn",
       label: label(ea), aIndex: x, bIndex: y, downstream: false,
-      ...(status !== "same"
+      ...(status === "arg-drift" || status === "output-drift"
         ? { differingPaths: differingPaths(reqSame ? ea.response : ea.request, reqSame ? eb.response : eb.request) }
         : {}),
     });
-  };
-  while (ai < a.events.length || bi < b.events.length) {
-    if (ai < a.events.length && pairedA.get(ai) === bi) { pushPair(ai, bi); ai++; bi++; }
-    else if (ai < a.events.length && !pairedA.has(ai)) {
-      const e = a.events[ai]!;
-      entries.push({ status: "removed", severity: isWrite(e) ? "fatal" : "warn", label: label(e), aIndex: ai, downstream: false });
-      ai++;
-    } else if (bi < b.events.length && !pairedB.has(bi)) {
-      const e = b.events[bi]!;
-      entries.push({ status: "added", severity: isWrite(e) ? "fatal" : "warn", label: label(e), bIndex: bi, downstream: false });
-      bi++;
-    } else { pushPair(ai, bi); ai++; bi++; }
   }
+  a.events.forEach((e, i) => {
+    if (!pairedA.has(i)) {
+      entries.push({ status: "removed", severity: isWrite(e) ? "fatal" : "warn", label: label(e), aIndex: i, downstream: false });
+    }
+  });
+  b.events.forEach((e, j) => {
+    if (!pairedB.has(j)) {
+      entries.push({ status: "added", severity: isWrite(e) ? "fatal" : "warn", label: label(e), bIndex: j, downstream: false });
+    }
+  });
+  // Baseline order for matched/removed; added steps slot in by candidate
+  // position relative to the matched candidate indices around them.
+  const sortKey = (e: DiffEntry): number => {
+    if (e.aIndex !== undefined) return e.aIndex;
+    const before = pairs.filter(([, bj]) => bj < (e.bIndex ?? 0)).length;
+    return before - 0.5 + (e.bIndex ?? 0) / 10000;
+  };
+  entries.sort((x, y) => sortKey(x) - sortKey(y));
 
   const firstFork = entries.findIndex((e) => e.status !== "same");
   entries.forEach((e, i) => { e.downstream = firstFork !== -1 && i > firstFork && e.status !== "same"; });
-  const summary: Record<DiffStatus, number> = { same: 0, "arg-drift": 0, "output-drift": 0, added: 0, removed: 0 };
+  const summary: Record<DiffStatus, number> = {
+    same: 0, "arg-drift": 0, "output-drift": 0, added: 0, removed: 0, "order-drift": 0,
+  };
   for (const e of entries) summary[e.status]++;
 
   const tokens = (t: Trace) => t.events.reduce((s, e) => s + (e.usage?.inputTokens ?? 0) + (e.usage?.outputTokens ?? 0), 0);
@@ -121,6 +186,7 @@ export function diffMarkdown(diff: TraceDiff, aName = "baseline", bName = "candi
     lines.push("");
     lines.push(`Verdict: **${diff.verdict}** · same ${diff.summary.same} · arg-drift ${diff.summary["arg-drift"]} · ` +
       `output-drift ${diff.summary["output-drift"]} · added ${diff.summary.added} · removed ${diff.summary.removed}` +
+      (diff.summary["order-drift"] ? ` · order-drift ${diff.summary["order-drift"]}` : "") +
       (diff.tokenDeltaPct !== null ? ` · tokens ${diff.tokenDeltaPct >= 0 ? "+" : ""}${diff.tokenDeltaPct}%` : ""));
     lines.push("");
     lines.push("| # | step | status | severity | note |");

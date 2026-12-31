@@ -2,7 +2,7 @@
 import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { diffHtml, diffMarkdown, diffTraces } from "./diff.js";
 import { scanSecrets } from "./normalize.js";
-import { readTrace } from "./store.js";
+import { migrateTrace, readTrace, serializeTrace } from "./store.js";
 
 const HELP = `forkpoint — Agent Flight Recorder
 
@@ -11,6 +11,7 @@ Usage:
   forkpoint inspect <trace.jsonl>
   forkpoint verify <trace.jsonl>          Scan for un-redacted secrets (pre-commit)
   forkpoint accept <candidate.jsonl> <baseline.jsonl>   Promote candidate to baseline
+  forkpoint migrate <trace.jsonl> [out.jsonl]   Upgrade a v1 cassette to schema v2 (default: in place)
 
 Exit codes: 0 = identical / ok, 1 = drift at/above --fail-on (default: fatal), 2 = usage or IO error.
 `;
@@ -49,11 +50,13 @@ function main(argv: string[]): void {
       const [path] = positional;
       if (!path) fail("usage: forkpoint inspect <trace.jsonl>");
       const trace = readTrace(path);
-      console.log(`trace ${trace.header.traceId} · ${trace.events.length} events · created ${trace.header.createdAt}`);
+      console.log(`trace ${trace.header.traceId} · schema v${trace.header.schemaVersion} · ${trace.events.length} events · created ${trace.header.createdAt}`);
       if (trace.header.toolSchemasHash) console.log(`toolSchemasHash ${trace.header.toolSchemasHash.slice(0, 12)}…`);
       for (const e of trace.events) {
         console.log(`#${e.seq} ${e.kind}${e.tool ? `:${e.tool}` : e.model ? `:${e.model}` : ""} ` +
-          `${e.status}${e.replayed ? " (replayed)" : ""} ${e.durationMs}ms key=${e.matchKey.slice(0, 8)} occ=${e.occurrence}`);
+          `${e.status}${e.replayed ? " (replayed)" : ""} ${e.durationMs}ms key=${e.matchKey.slice(0, 8)} occ=${e.occurrence}` +
+          `${e.callId ? ` call=${e.parentId ? `${e.parentId}/` : ""}${e.callId}#${e.attempt ?? 0}` : ""}` +
+          `${e.parallelGroupId ? ` ∥${e.parallelGroupId}` : ""}`);
       }
     } else if (cmd === "verify") {
       const [path] = positional;
@@ -70,6 +73,13 @@ function main(argv: string[]): void {
       readTrace(candidate); // validate before promoting
       copyFileSync(candidate, baseline);
       console.log(`baseline updated: ${baseline} ← ${candidate} (review the diff before committing)`);
+    } else if (cmd === "migrate") {
+      const [path, out] = positional;
+      if (!path) fail("usage: forkpoint migrate <trace.jsonl> [out.jsonl]");
+      const trace = readTrace(path);
+      if (trace.header.schemaVersion === 2) { console.log(`${path} is already schema v2`); return; }
+      writeFileSync(out ?? path, serializeTrace(migrateTrace(trace)));
+      console.log(`migrated ${path} schema v1 -> v2${out ? ` (${out})` : ""}; seq semantics annotated as completion order`);
     } else {
       fail(`unknown command "${cmd}"\n\n${HELP}`);
     }

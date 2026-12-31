@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.0 — unreleased (Roadmap Phase 2.1: concurrency determinism)
+
+- Cassette schema v2: `seq`/`startSeq` is start order, `endSeq` is
+  completion order, header carries `seqSemantics`. v1 cassettes still
+  read/replay; `forkpoint migrate` upgrades with semantics annotated
+  (seq meaning is never redefined in place). Future schema versions fail
+  with an upgrade hint instead of a cryptic crash.
+- Replay matches exact occurrence, not completion queue order: identical
+  parallel calls completing out of order no longer swap responses
+  (including in legacy v1 cassettes).
+- Explicit call identity: `recorder.tool/llm(..., { callId, parentId,
+  attempt, parallelGroupId })`, uniqueness scope `(parentId, callId,
+  attempt)`, retries auto-increment attempt. Identity hit with drifted
+  arguments fails closed; unknown identity in an identity baseline fails
+  closed; legacy no-identity baselines fall back to occurrence matching.
+  `wrapMcpClient` accepts an `identity(name, args)` extractor.
+- `recorder.scope(parentId, fn, { parallel })` via AsyncLocalStorage.
+- Diff: identity alignment before label LCS; new `order-drift` status
+  (warn) for reordered matched calls, exempt only inside explicitly
+  marked parallel groups.
+- Property test: 100 shuffled-completion parallel runs replay identically.
+- Design review (Gemini) adopted: no silent seq redefinition, no
+  auto-generated callIds, no blanket sibling-reorder exemption.
+
 ## 0.2.0 — unreleased (Roadmap Phase 1)
 
 - Real-SDK smoke tests: `openai` 7.83.0, `@anthropic-ai/sdk` 1.25.0,

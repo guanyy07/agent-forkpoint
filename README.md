@@ -6,8 +6,8 @@
 A lightweight record/replay and regression-diff tool for LLM / MCP calls:
 `wrapFetch` and `wrapMcpClient` freeze external interactions into a
 Git-reviewable JSONL cassette; offline replay locates the first divergence
-and blocks write-tool drift. Current focus: serial, mostly non-streaming
-agent runs. It does **not** claim absolute determinism — side effects behind
+and blocks write-tool drift. Parallel tool-call fan-out is handled deterministically (see
+Concurrency); streaming is aggregated, not byte-replayed. It does **not** claim absolute determinism — side effects behind
 tools are frozen at the I/O boundary, not snapshotted.
 
 ## Why
@@ -24,8 +24,9 @@ trace; cassette libraries replay it. Forkpoint answers the CI question:
 - **Fail-closed**: a replay miss never falls through to a live call — least
   of all a write tool. Misses report the closest recorded candidates and
   the fields that differ.
-- **First-fork diff**: LCS alignment, `arg-drift` / `output-drift` /
-  `added` / `removed`, downstream cascade folding, write drift = `FATAL`.
+- **First-fork diff**: identity + LCS alignment, `arg-drift` /
+  `output-drift` / `added` / `removed` / `order-drift`, downstream
+  cascade folding, write drift = `FATAL`.
   Markdown for PR comments, single-file HTML for humans.
 - **Secrets never land on disk**: redaction happens before storage, with
   stable distinguishing placeholders (`[REDACTED:<hash8>]`) so diffs can
@@ -76,10 +77,46 @@ Exit codes: `0` identical/ok · `1` drift at/above `--fail-on` · `2` usage/IO e
 | `mock-llm` | frozen | live | MCP server regression (use with care) |
 
 Matching is by canonical request fingerprint (noise-stripped, redacted,
-key-sorted) plus occurrence order, so polling the same tool
-(`pending → done`) replays correctly. Volatile fields can be excluded with
+key-sorted) plus **exact occurrence**, so polling the same tool
+(`pending → done`) replays correctly even when identical calls complete
+out of order. Volatile fields can be excluded with
 `ignorePaths: ["date"]` — system prompts containing "Today is …" are the
 usual suspect.
+
+## Concurrency
+
+Parallel fan-out (one LLM turn, many tool calls) is where cassette replay
+usually breaks: completion order shuffles, identical calls swap responses,
+diffs cry wolf. Forkpoint's rules:
+
+- Events carry **start order** (`seq`/`startSeq`, assigned synchronously
+  at dispatch) and **completion order** (`endSeq`) separately. Traces are
+  stored in start order; shuffling completion changes nothing.
+- Replay matches **exact occurrence**, never queue order — occurrence *N*
+  gets the recorded occurrence *N* response.
+- For initiation jitter (parallel branches starting in different order
+  across runs), pin identity with the model's own tool-call id:
+
+```ts
+await recorder.scope(turnId, async () => {
+  await Promise.all(toolCalls.map((tc) =>
+    recorder.tool(tc.name, tc.args, () => runTool(tc), { callId: tc.id })));
+}, { parallel: true });
+```
+
+  Identity is `(parentId, callId, attempt)`; sequential retries of the
+  same callId auto-increment `attempt` (parallel/hedged retries must pass
+  explicit `attempt` — implicit allocation under overlap is rejected,
+  since who gets which attempt would depend on initiation jitter).
+  Identity matched but arguments drifted ⇒
+  fail-closed miss, never a silent fallback. `callId` is explicit-only by
+  design: auto-generated ids shift under retries/conditional branches.
+- Reordering is **not** blanket-exempt in diffs: only siblings inside an
+  explicitly marked parallel group (`scope(..., { parallel: true })` or
+  `parallelGroupId`) may reorder freely. Any other flip is `order-drift`
+  (warn), because completion order can carry write-then-read semantics.
+- Property-tested: 100 shuffled-completion runs of a parallel fan-out
+  replay to the identical verdict, each caller receiving its own response.
 
 ## Cassette format
 
@@ -88,10 +125,24 @@ JSONL, append-friendly, diffable in PRs. First line is a header
 one event (`kind`, `tool`/`model`, `matchKey`, `occurrence`, redacted
 `request`/`response`, `status`, `durationMs`, `usage`).
 
+Schema **v2** (current): `seq`/`startSeq` = start order, `endSeq` =
+completion order, optional `callId`/`parentId`/`attempt`/`parallelGroupId`.
+Schema **v1** cassettes (completion-order `seq`, no identity) still read
+and replay; `forkpoint migrate <trace.jsonl>` upgrades them with the seq
+semantics annotated, never silently redefined.
+
 ## Limitations (honest list)
 
-- Concurrent identical calls match by occurrence order and can misalign;
-  the recorder warns when it detects overlap.
+- Concurrent identical calls **without** `callId` match by start
+  occurrence: completion shuffling is safe, but initiation jitter (two
+  branches starting in swapped order) can still swap them. The recorder
+  warns once; pass `callId` to pin identity.
+- `recorder.scope()` uses AsyncLocalStorage, which some libraries lose
+  across worker/subprocess/EventEmitter boundaries — pass `parentId`
+  explicitly there. A nested non-parallel scope clears the inherited
+  parallel group (branch isolation); reuse of one `parentId` for two
+  separate parallel groups makes them one group for reorder purposes, so
+  keep turn ids unique.
 - Streaming responses are aggregated semantically and re-synthesized on
   replay (single chunk), not replayed byte-for-byte; recording reads a
   cloned body, so TTFT-sensitive paths should validate first.
@@ -136,11 +187,12 @@ local mock endpoints / in-memory transport, no real keys:
 
 ## Status
 
-`0.2.0` in development (Phase 1 of [docs/ROADMAP.md](docs/ROADMAP.md):
-real-SDK smoke tests + GitHub Action). Package name
-`agent-flight-recorder` was already taken on npm, hence
-**agent-forkpoint** (the fork point is the product). Not yet published;
-GitHub/npm release pending owner confirmation.
+`0.3.0` in development (Phase 2 of [docs/ROADMAP.md](docs/ROADMAP.md):
+concurrency determinism; streaming fidelity next). Source is public at
+[github.com/guanyy07/agent-forkpoint](https://github.com/guanyy07/agent-forkpoint);
+npm publish pending owner account. Package name `agent-flight-recorder`
+was already taken on npm, hence **agent-forkpoint** (the fork point is
+the product).
 
 ## License
 

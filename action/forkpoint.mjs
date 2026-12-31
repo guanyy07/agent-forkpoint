@@ -36,6 +36,9 @@ function label(e) {
 function alignKey(e) {
   return label(e);
 }
+function identityKey(e) {
+  return e.callId === void 0 ? null : `${e.parentId ?? ""}\0${e.callId}\0${e.attempt ?? 0}`;
+}
 function lcsPairs(a, b) {
   const n = a.length, m = b.length;
   const dp = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
@@ -58,50 +61,96 @@ function lcsPairs(a, b) {
 }
 function diffTraces(a, b, opts = {}) {
   const isWrite = (e) => e.kind === "mcp" && e.tool !== void 0 && ((opts.writeTools ?? []).includes(e.tool) || WRITE_HINT.test(e.tool));
-  const pairs = lcsPairs(a.events, b.events);
-  const pairedA = new Map(pairs);
-  const pairedB = new Map(pairs.map(([x, y]) => [y, x]));
+  const pairs = [];
+  const pairedA = /* @__PURE__ */ new Set();
+  const pairedB = /* @__PURE__ */ new Set();
+  const bByIdentity = /* @__PURE__ */ new Map();
+  b.events.forEach((e, j) => {
+    const k = identityKey(e);
+    if (k !== null) {
+      const q = bByIdentity.get(k) ?? [];
+      q.push(j);
+      bByIdentity.set(k, q);
+    }
+  });
+  a.events.forEach((e, i) => {
+    const k = identityKey(e);
+    if (k === null) return;
+    const q = bByIdentity.get(k);
+    if (q && q.length > 0) {
+      const j = q.shift();
+      pairs.push([i, j]);
+      pairedA.add(i);
+      pairedB.add(j);
+    }
+  });
+  const restA = a.events.map((e, i) => [e, i]).filter(([, i]) => !pairedA.has(i));
+  const restB = b.events.map((e, j) => [e, j]).filter(([, j]) => !pairedB.has(j));
+  for (const [x, y] of lcsPairs(restA.map(([e]) => e), restB.map(([e]) => e))) {
+    const i = restA[x][1], j = restB[y][1];
+    pairs.push([i, j]);
+    pairedA.add(i);
+    pairedB.add(j);
+  }
+  pairs.sort((p, q) => p[0] - q[0]);
+  const reordered = /* @__PURE__ */ new Set();
+  for (let p = 0; p < pairs.length; p++) {
+    for (let q = p + 1; q < pairs.length; q++) {
+      const [ai, bi] = pairs[p], [aj, bj] = pairs[q];
+      if (bi < bj) continue;
+      const ea1 = a.events[ai], ea2 = a.events[aj];
+      const eb1 = b.events[bi], eb2 = b.events[bj];
+      const exempt = ea1.parallelGroupId !== void 0 && ea1.parallelGroupId === ea2.parallelGroupId && eb1.parallelGroupId === ea1.parallelGroupId && eb2.parallelGroupId === ea1.parallelGroupId;
+      if (!exempt) {
+        reordered.add(ai);
+        reordered.add(aj);
+      }
+    }
+  }
   const entries = [];
-  let ai = 0, bi = 0;
-  const pushPair = (x, y) => {
+  for (const [x, y] of pairs) {
     const ea = a.events[x], eb = b.events[y];
     const reqSame = canonical(ea.request) === canonical(eb.request);
     const resSame = canonical(ea.response) === canonical(eb.response);
-    const status = !reqSame ? "arg-drift" : !resSame ? "output-drift" : "same";
+    const status = !reqSame ? "arg-drift" : !resSame ? "output-drift" : reordered.has(x) ? "order-drift" : "same";
     entries.push({
       status,
-      severity: status === "same" ? "info" : isWrite(ea) ? "fatal" : "warn",
+      severity: status === "same" ? "info" : status === "order-drift" ? "warn" : isWrite(ea) ? "fatal" : "warn",
       label: label(ea),
       aIndex: x,
       bIndex: y,
       downstream: false,
-      ...status !== "same" ? { differingPaths: differingPaths(reqSame ? ea.response : ea.request, reqSame ? eb.response : eb.request) } : {}
+      ...status === "arg-drift" || status === "output-drift" ? { differingPaths: differingPaths(reqSame ? ea.response : ea.request, reqSame ? eb.response : eb.request) } : {}
     });
-  };
-  while (ai < a.events.length || bi < b.events.length) {
-    if (ai < a.events.length && pairedA.get(ai) === bi) {
-      pushPair(ai, bi);
-      ai++;
-      bi++;
-    } else if (ai < a.events.length && !pairedA.has(ai)) {
-      const e = a.events[ai];
-      entries.push({ status: "removed", severity: isWrite(e) ? "fatal" : "warn", label: label(e), aIndex: ai, downstream: false });
-      ai++;
-    } else if (bi < b.events.length && !pairedB.has(bi)) {
-      const e = b.events[bi];
-      entries.push({ status: "added", severity: isWrite(e) ? "fatal" : "warn", label: label(e), bIndex: bi, downstream: false });
-      bi++;
-    } else {
-      pushPair(ai, bi);
-      ai++;
-      bi++;
-    }
   }
+  a.events.forEach((e, i) => {
+    if (!pairedA.has(i)) {
+      entries.push({ status: "removed", severity: isWrite(e) ? "fatal" : "warn", label: label(e), aIndex: i, downstream: false });
+    }
+  });
+  b.events.forEach((e, j) => {
+    if (!pairedB.has(j)) {
+      entries.push({ status: "added", severity: isWrite(e) ? "fatal" : "warn", label: label(e), bIndex: j, downstream: false });
+    }
+  });
+  const sortKey = (e) => {
+    if (e.aIndex !== void 0) return e.aIndex;
+    const before = pairs.filter(([, bj]) => bj < (e.bIndex ?? 0)).length;
+    return before - 0.5 + (e.bIndex ?? 0) / 1e4;
+  };
+  entries.sort((x, y) => sortKey(x) - sortKey(y));
   const firstFork = entries.findIndex((e) => e.status !== "same");
   entries.forEach((e, i) => {
     e.downstream = firstFork !== -1 && i > firstFork && e.status !== "same";
   });
-  const summary = { same: 0, "arg-drift": 0, "output-drift": 0, added: 0, removed: 0 };
+  const summary = {
+    same: 0,
+    "arg-drift": 0,
+    "output-drift": 0,
+    added: 0,
+    removed: 0,
+    "order-drift": 0
+  };
   for (const e of entries) summary[e.status]++;
   const tokens = (t) => t.events.reduce((s, e) => s + (e.usage?.inputTokens ?? 0) + (e.usage?.outputTokens ?? 0), 0);
   const ta = tokens(a), tb = tokens(b);
@@ -123,7 +172,7 @@ function diffMarkdown(diff, aName = "baseline", bName = "candidate") {
     const fork = diff.entries[diff.firstFork];
     lines.push(`\u{1F500} **First fork at step ${diff.firstFork}**: \`${fork.label}\` \u2014 ${fork.status}` + (fork.differingPaths?.length ? ` (differs at ${fork.differingPaths.map((p) => `\`${p}\``).join(", ")})` : "") + ` [${fork.severity.toUpperCase()}]`);
     lines.push("");
-    lines.push(`Verdict: **${diff.verdict}** \xB7 same ${diff.summary.same} \xB7 arg-drift ${diff.summary["arg-drift"]} \xB7 output-drift ${diff.summary["output-drift"]} \xB7 added ${diff.summary.added} \xB7 removed ${diff.summary.removed}` + (diff.tokenDeltaPct !== null ? ` \xB7 tokens ${diff.tokenDeltaPct >= 0 ? "+" : ""}${diff.tokenDeltaPct}%` : ""));
+    lines.push(`Verdict: **${diff.verdict}** \xB7 same ${diff.summary.same} \xB7 arg-drift ${diff.summary["arg-drift"]} \xB7 output-drift ${diff.summary["output-drift"]} \xB7 added ${diff.summary.added} \xB7 removed ${diff.summary.removed}` + (diff.summary["order-drift"] ? ` \xB7 order-drift ${diff.summary["order-drift"]}` : "") + (diff.tokenDeltaPct !== null ? ` \xB7 tokens ${diff.tokenDeltaPct >= 0 ? "+" : ""}${diff.tokenDeltaPct}%` : ""));
     lines.push("");
     lines.push("| # | step | status | severity | note |");
     lines.push("|---|------|--------|----------|------|");
@@ -158,12 +207,18 @@ ${rows}</table></body></html>
 
 // src/store.ts
 import { readFileSync, writeFileSync, appendFileSync } from "node:fs";
+function serializeTrace(trace) {
+  return [JSON.stringify(trace.header), ...trace.events.map((e) => JSON.stringify(e))].join("\n") + "\n";
+}
 function parseTrace(text) {
   const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
   if (lines.length === 0) throw new Error("empty trace");
   const header = JSON.parse(lines[0]);
-  if (header.type !== "header" || header.schemaVersion !== 1) {
-    throw new Error("invalid trace header (expected schemaVersion 1)");
+  if (header.type !== "header") throw new Error('invalid trace header (expected type "header")');
+  if (header.schemaVersion !== 1 && header.schemaVersion !== 2) {
+    throw new Error(
+      `unsupported trace schemaVersion ${String(header.schemaVersion)} (this forkpoint reads 1-2; upgrade agent-forkpoint to read this cassette)`
+    );
   }
   const events = lines.slice(1).map((l, i) => {
     const e = JSON.parse(l);
@@ -171,6 +226,13 @@ function parseTrace(text) {
     return e;
   });
   return { header, events };
+}
+function migrateTrace(trace) {
+  if (trace.header.schemaVersion === 2) return trace;
+  return {
+    header: { ...trace.header, schemaVersion: 2, seqSemantics: "completion" },
+    events: trace.events.map((e) => ({ ...e, endSeq: e.endSeq ?? e.seq }))
+  };
 }
 function readTrace(path) {
   return parseTrace(readFileSync(path, "utf8"));
@@ -184,6 +246,7 @@ Usage:
   forkpoint inspect <trace.jsonl>
   forkpoint verify <trace.jsonl>          Scan for un-redacted secrets (pre-commit)
   forkpoint accept <candidate.jsonl> <baseline.jsonl>   Promote candidate to baseline
+  forkpoint migrate <trace.jsonl> [out.jsonl]   Upgrade a v1 cassette to schema v2 (default: in place)
 
 Exit codes: 0 = identical / ok, 1 = drift at/above --fail-on (default: fatal), 2 = usage or IO error.
 `;
@@ -219,10 +282,10 @@ function main(argv) {
       const [path] = positional;
       if (!path) fail("usage: forkpoint inspect <trace.jsonl>");
       const trace = readTrace(path);
-      console.log(`trace ${trace.header.traceId} \xB7 ${trace.events.length} events \xB7 created ${trace.header.createdAt}`);
+      console.log(`trace ${trace.header.traceId} \xB7 schema v${trace.header.schemaVersion} \xB7 ${trace.events.length} events \xB7 created ${trace.header.createdAt}`);
       if (trace.header.toolSchemasHash) console.log(`toolSchemasHash ${trace.header.toolSchemasHash.slice(0, 12)}\u2026`);
       for (const e of trace.events) {
-        console.log(`#${e.seq} ${e.kind}${e.tool ? `:${e.tool}` : e.model ? `:${e.model}` : ""} ${e.status}${e.replayed ? " (replayed)" : ""} ${e.durationMs}ms key=${e.matchKey.slice(0, 8)} occ=${e.occurrence}`);
+        console.log(`#${e.seq} ${e.kind}${e.tool ? `:${e.tool}` : e.model ? `:${e.model}` : ""} ${e.status}${e.replayed ? " (replayed)" : ""} ${e.durationMs}ms key=${e.matchKey.slice(0, 8)} occ=${e.occurrence}${e.callId ? ` call=${e.parentId ? `${e.parentId}/` : ""}${e.callId}#${e.attempt ?? 0}` : ""}${e.parallelGroupId ? ` \u2225${e.parallelGroupId}` : ""}`);
       }
     } else if (cmd === "verify") {
       const [path] = positional;
@@ -239,6 +302,16 @@ function main(argv) {
       readTrace(candidate);
       copyFileSync(candidate, baseline);
       console.log(`baseline updated: ${baseline} \u2190 ${candidate} (review the diff before committing)`);
+    } else if (cmd === "migrate") {
+      const [path, out] = positional;
+      if (!path) fail("usage: forkpoint migrate <trace.jsonl> [out.jsonl]");
+      const trace = readTrace(path);
+      if (trace.header.schemaVersion === 2) {
+        console.log(`${path} is already schema v2`);
+        return;
+      }
+      writeFileSync2(out ?? path, serializeTrace(migrateTrace(trace)));
+      console.log(`migrated ${path} schema v1 -> v2${out ? ` (${out})` : ""}; seq semantics annotated as completion order`);
     } else {
       fail(`unknown command "${cmd}"
 

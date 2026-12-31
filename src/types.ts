@@ -4,7 +4,16 @@ export type EventStatus = "ok" | "error" | "aborted";
 
 export interface TraceHeader {
   type: "header";
-  schemaVersion: 1;
+  /**
+   * v1: `seq` is completion order, no identity fields.
+   * v2: `seq`/`startSeq` is start order, `endSeq` is completion order,
+   * optional callId/parentId/attempt/parallelGroupId identity fields.
+   * Readers accept both; writers emit v2. `seq` semantics are never
+   * redefined in place — that is what the version bump is for.
+   */
+  schemaVersion: 1 | 2;
+  /** Explicit seq semantics so new tools never misread old traces. */
+  seqSemantics?: "start" | "completion";
   traceId: string;
   createdAt: string;
   toolSchemasHash?: string;
@@ -14,7 +23,15 @@ export interface TraceHeader {
 
 export interface TraceEvent {
   type: "event";
+  /**
+   * v2: start order (=== startSeq). v1: completion order.
+   * Check header.schemaVersion / seqSemantics before interpreting.
+   */
   seq: number;
+  /** Start order within the trace (v2+). Assigned synchronously at dispatch. */
+  startSeq?: number;
+  /** Completion order within the trace (v2+; migrated v1 gets endSeq=seq). */
+  endSeq?: number;
   kind: EventKind;
   /** MCP tool name, when kind === "mcp". */
   tool?: string;
@@ -24,6 +41,23 @@ export interface TraceEvent {
   matchKey: string;
   /** Nth occurrence of this matchKey within the trace (polling support). */
   occurrence: number;
+  /**
+   * Explicit stable identity of this logical call, e.g. an OpenAI
+   * tool_call id. Never auto-generated: counter/UUID ids shift under
+   * retries and conditional branches and would poison matching.
+   * Uniqueness scope is (parentId, callId, attempt).
+   */
+  callId?: string;
+  /** Parent turn/scope id (explicit, or from recorder.scope()). */
+  parentId?: string;
+  /** Retry attempt for the same (parentId, callId); auto-increments. */
+  attempt?: number;
+  /**
+   * Explicit unordered sibling group: reordering inside the group is
+   * not drift. Without this mark, reordering is reported (order-drift),
+   * because completion order can carry real side-effect semantics.
+   */
+  parallelGroupId?: string;
   request: unknown;
   response: unknown;
   status: EventStatus;
@@ -35,6 +69,14 @@ export interface TraceEvent {
 export interface Trace {
   header: TraceHeader;
   events: TraceEvent[];
+}
+
+/** Per-call identity options for recorder.llm() / recorder.tool(). */
+export interface CallOptions {
+  callId?: string;
+  parentId?: string;
+  attempt?: number;
+  parallelGroupId?: string;
 }
 
 export interface RecorderOptions {

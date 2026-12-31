@@ -1,11 +1,12 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { canonical, differingPaths, fingerprint, prepare, aggregateSSE, sha256 } from "./normalize.js";
-import type { EventKind, Mode, RecorderOptions, Trace, TraceEvent, TraceHeader } from "./types.js";
+import type { CallOptions, EventKind, Mode, RecorderOptions, Trace, TraceEvent, TraceHeader } from "./types.js";
 
 export class ReplayMissError extends Error {
   readonly kind: EventKind;
   readonly tool?: string;
   readonly candidates: Array<{ seq: number; tool?: string; differingPaths: string[] }>;
-  constructor(kind: EventKind, tool: string | undefined, request: unknown, pool: TraceEvent[]) {
+  constructor(kind: EventKind, tool: string | undefined, request: unknown, pool: TraceEvent[], detail?: string) {
     const same = pool.filter((e) => e.kind === kind && (tool === undefined || e.tool === tool));
     const candidates = same.slice(0, 3).map((e) => ({
       seq: e.seq,
@@ -15,6 +16,7 @@ export class ReplayMissError extends Error {
     super(
       `replay miss: no recorded ${kind}${tool ? ` tool "${tool}"` : ""} call matches this request. ` +
       `Fail-closed: the live call was NOT executed. ` +
+      (detail ? `${detail} ` : "") +
       (candidates.length
         ? `Closest recorded candidates: ${candidates.map((c) => `#${c.seq} differs at [${c.differingPaths.join(", ") || "occurrence count"}]`).join("; ")}`
         : "No recorded calls of this kind/tool exist in the baseline."),
@@ -28,16 +30,32 @@ export class ReplayMissError extends Error {
 
 const WRITE_HINT = /(write|delete|remove|create|update|insert|send|exec|run|push|deploy|transfer|pay)/i;
 
+interface ScopeContext { parentId?: string; parallelGroupId?: string }
+
+function identityKey(parentId: string | undefined, callId: string, attempt: number): string {
+  return `${parentId ?? ""}\0${callId}\0${attempt}`;
+}
+
 export class FlightRecorder {
   readonly mode: Mode;
   private opts: RecorderOptions;
   private events: TraceEvent[] = [];
-  private seq = 0;
+  /** Start-order counter, assigned synchronously at dispatch. */
+  private nextStartSeq = 0;
+  /** Completion-order counter, assigned when an event lands. */
+  private nextEndSeq = 0;
   private seen = new Map<string, number>();
-  /** Remaining baseline events per matchKey, consumed in occurrence order. */
-  private pool = new Map<string, TraceEvent[]>();
+  /** Baseline events by matchKey + exact occurrence (polling-safe). */
+  private byOccurrence = new Map<string, TraceEvent>();
+  /** Baseline events by (parentId, callId, attempt) identity. */
+  private byIdentity = new Map<string, TraceEvent[]>();
+  private baselineHasIdentity = false;
   private baselineEvents: TraceEvent[] = [];
   private inFlight = new Set<string>();
+  private warnedConcurrent = new Set<string>();
+  private attemptCounters = new Map<string, number>();
+  private identityInFlight = new Set<string>();
+  private als = new AsyncLocalStorage<ScopeContext>();
 
   constructor(opts: RecorderOptions) {
     this.mode = opts.mode;
@@ -46,9 +64,23 @@ export class FlightRecorder {
       if (!opts.baseline) throw new Error(`mode "${opts.mode}" requires a baseline trace`);
       this.baselineEvents = opts.baseline.events;
       for (const e of opts.baseline.events) {
-        const q = this.pool.get(e.matchKey) ?? [];
-        q.push(e);
-        this.pool.set(e.matchKey, q);
+        // Exact occurrence, not queue order: a v1 cassette stores events in
+        // completion order, so queue-shift would hand occurrence 0 the
+        // response of whichever identical call finished first. (Occurrence
+        // itself was always assigned at dispatch start, even in v1.)
+        // Identity events are NOT indexed here: the occurrence path must
+        // never steal an event that identity matching owns (double-consume).
+        if (e.callId === undefined) this.byOccurrence.set(`${e.matchKey}\0${e.occurrence}`, e);
+        if (e.callId !== undefined) {
+          this.baselineHasIdentity = true;
+          const k = identityKey(e.parentId, e.callId, e.attempt ?? 0);
+          const q = this.byIdentity.get(k) ?? [];
+          q.push(e);
+          this.byIdentity.set(k, q);
+        }
+      }
+      for (const q of this.byIdentity.values()) {
+        q.sort((x, y) => (x.startSeq ?? x.seq) - (y.startSeq ?? y.seq));
       }
     }
   }
@@ -56,7 +88,8 @@ export class FlightRecorder {
   header(): TraceHeader {
     return {
       type: "header",
-      schemaVersion: 1,
+      schemaVersion: 2,
+      seqSemantics: "start",
       traceId: this.opts.traceId ?? `trace-${Date.now().toString(36)}`,
       createdAt: new Date().toISOString(),
       ...(this.opts.toolSchemasHash ? { toolSchemasHash: this.opts.toolSchemasHash } : {}),
@@ -66,11 +99,31 @@ export class FlightRecorder {
   }
 
   trace(): Trace {
-    return { header: this.header(), events: [...this.events] };
+    // Start order, regardless of completion interleaving.
+    return { header: this.header(), events: [...this.events].sort((a, b) => a.seq - b.seq) };
   }
 
   isWriteTool(tool: string): boolean {
     return (this.opts.writeTools ?? []).includes(tool) || WRITE_HINT.test(tool);
+  }
+
+  /**
+   * Run fn inside a parent scope: every recorded call inside carries
+   * parentId (explicit per-call parentId wins). With { parallel: true }
+   * the scope is also an unordered sibling group — reordering inside it
+   * is not drift. Nested scopes override. Note AsyncLocalStorage can be
+   * lost across worker/subprocess/EventEmitter boundaries in some libs;
+   * pass parentId explicitly there.
+   */
+  scope<T>(parentId: string, fn: () => Promise<T>, opts: { parallel?: boolean } = {}): Promise<T> {
+    // A nested non-parallel scope is a branch boundary: it clears the
+    // inherited parallel group so sequential steps inside one branch are
+    // not reorder-exempt just because an ancestor fanned out.
+    const ctx: ScopeContext = {
+      parentId,
+      ...(opts.parallel ? { parallelGroupId: parentId } : {}),
+    };
+    return this.als.run(ctx, fn);
   }
 
   private llmLive(): boolean { return this.mode === "record" || this.mode === "frozen-tools"; }
@@ -84,25 +137,83 @@ export class FlightRecorder {
     liveEnabled: boolean,
     decode: (recorded: unknown) => T,
     encode: (value: T) => unknown,
+    callOpts: CallOptions = {},
   ): Promise<T> {
+    // Everything up to the first await runs synchronously in call order,
+    // so startSeq/occurrence/attempt reflect initiation, not completion.
+    const startSeq = this.nextStartSeq++;
     const prepared = prepare(request, this.opts);
     const matchKey = fingerprint({ kind, tool: label.tool ?? null, request: prepared });
     const occurrence = this.seen.get(matchKey) ?? 0;
     this.seen.set(matchKey, occurrence + 1);
+    const scope = this.als.getStore();
+    const parentId = callOpts.parentId ?? scope?.parentId;
+    const parallelGroupId = callOpts.parallelGroupId ?? scope?.parallelGroupId;
+    const callId = callOpts.callId;
+    let attempt: number | undefined;
+    let implicitAttemptKey: string | undefined;
+    if (callId !== undefined) {
+      const base = `${parentId ?? ""}\0${callId}`;
+      attempt = callOpts.attempt ?? this.attemptCounters.get(base) ?? 0;
+      this.attemptCounters.set(base, Math.max(this.attemptCounters.get(base) ?? 0, attempt + 1));
+      if (callOpts.attempt === undefined) {
+        // Parallel/hedged retries of one identity with implicit attempt:
+        // who gets attempt N depends on initiation jitter, so responses
+        // can swap silently. Require explicit attempt there. Sequential
+        // retries never overlap and stay implicit-friendly.
+        if (this.identityInFlight.has(base)) {
+          throw new Error(
+            `[forkpoint] parallel calls share identity (parentId=${parentId ?? "-"}, callId=${callId}) ` +
+            `with implicit attempt; pass explicit { attempt } for hedged/parallel retries`);
+        }
+        implicitAttemptKey = base;
+        this.identityInFlight.add(base);
+      }
+    }
+    const identity: Partial<TraceEvent> = {
+      ...(callId !== undefined ? { callId, attempt: attempt ?? 0 } : {}),
+      ...(parentId !== undefined ? { parentId } : {}),
+      ...(parallelGroupId !== undefined ? { parallelGroupId } : {}),
+    };
     const started = Date.now();
 
     if (!liveEnabled) {
-      const queue = this.pool.get(matchKey) ?? [];
-      const recorded = queue.shift();
-      if (!recorded) throw new ReplayMissError(kind, label.tool, prepared, this.baselineEvents);
+      let recorded: TraceEvent | undefined;
+      if (callId !== undefined && this.baselineHasIdentity) {
+        const q = this.byIdentity.get(identityKey(parentId, callId, attempt ?? 0)) ?? [];
+        recorded = q.shift();
+        if (!recorded) {
+          if (implicitAttemptKey) this.identityInFlight.delete(implicitAttemptKey);
+          throw new ReplayMissError(kind, label.tool, prepared, this.baselineEvents,
+            `Identity (parentId=${parentId ?? "-"}, callId=${callId}, attempt=${attempt ?? 0}) is not in the baseline; not falling back to occurrence matching.`);
+        }
+        this.byOccurrence.delete(`${recorded.matchKey}\0${recorded.occurrence}`);
+        if (recorded.matchKey !== matchKey) {
+          if (implicitAttemptKey) this.identityInFlight.delete(implicitAttemptKey);
+          throw new ReplayMissError(kind, label.tool, prepared, [recorded],
+            `Identity (parentId=${parentId ?? "-"}, callId=${callId}, attempt=${attempt ?? 0}) matched but its arguments drifted.`);
+        }
+      } else {
+        // No callId, or a legacy baseline with no identity events at all:
+        // exact-occurrence matching (initiation jitter without callId can
+        // still swap identical calls — pass callId to pin identity).
+        const k = `${matchKey}\0${occurrence}`;
+        recorded = this.byOccurrence.get(k);
+        if (recorded) this.byOccurrence.delete(k);
+        if (!recorded) {
+          if (implicitAttemptKey) this.identityInFlight.delete(implicitAttemptKey);
+          throw new ReplayMissError(kind, label.tool, prepared, this.baselineEvents);
+        }
+      }
       this.events.push({
-        type: "event", seq: this.seq++, kind,
+        type: "event", seq: startSeq, startSeq, endSeq: this.nextEndSeq++, kind,
         ...(label.tool ? { tool: label.tool } : {}),
         ...(label.model ? { model: label.model } : {}),
-        matchKey, occurrence, request: prepared, response: recorded.response,
+        matchKey, occurrence, ...identity, request: prepared, response: recorded.response,
         status: recorded.status, durationMs: 0, replayed: true,
         ...(recorded.usage ? { usage: recorded.usage } : {}),
       });
+      if (implicitAttemptKey) this.identityInFlight.delete(implicitAttemptKey);
       if (recorded.status === "error") {
         const msg = (recorded.response as { error?: string } | null)?.error ?? "recorded error";
         throw new Error(msg);
@@ -110,48 +221,54 @@ export class FlightRecorder {
       return decode(recorded.response);
     }
 
-    if (this.inFlight.has(matchKey)) {
-      console.warn("[forkpoint] concurrent identical calls detected; occurrence-order matching may misalign under concurrency");
+    if (this.inFlight.has(matchKey) && callId === undefined && !this.warnedConcurrent.has(matchKey)) {
+      this.warnedConcurrent.add(matchKey);
+      console.warn("[forkpoint] concurrent identical calls without callId: matching is by start occurrence; initiation jitter can swap them — pass { callId } to pin identity");
     }
     this.inFlight.add(matchKey);
     try {
       const value = await live();
       const response = prepare(encode(value), this.opts);
       this.events.push({
-        type: "event", seq: this.seq++, kind,
+        type: "event", seq: startSeq, startSeq, endSeq: this.nextEndSeq++, kind,
         ...(label.tool ? { tool: label.tool } : {}),
         ...(label.model ? { model: label.model } : {}),
-        matchKey, occurrence, request: prepared, response,
+        matchKey, occurrence, ...identity, request: prepared, response,
         status: "ok", durationMs: Date.now() - started,
         ...usageOf(response),
       });
       return value;
     } catch (err) {
       this.events.push({
-        type: "event", seq: this.seq++, kind,
+        type: "event", seq: startSeq, startSeq, endSeq: this.nextEndSeq++, kind,
         ...(label.tool ? { tool: label.tool } : {}),
         ...(label.model ? { model: label.model } : {}),
-        matchKey, occurrence, request: prepared,
+        matchKey, occurrence, ...identity, request: prepared,
         response: { error: err instanceof Error ? err.message : String(err) },
         status: "error", durationMs: Date.now() - started,
       });
       throw err;
     } finally {
       this.inFlight.delete(matchKey);
+      if (implicitAttemptKey) this.identityInFlight.delete(implicitAttemptKey);
     }
   }
 
   /** Record/replay an LLM call. In frozen-tools mode the LLM stays live. */
-  llm<T>(request: unknown, live: () => Promise<T>): Promise<T> {
+  llm<T>(request: unknown, live: () => Promise<T>, opts: CallOptions = {}): Promise<T> {
     const model = (request as { model?: string } | null)?.model;
     return this.dispatch("llm", model ? { model } : {}, request, live, this.llmLive(),
-      (r) => r as T, (v) => v);
+      (r) => r as T, (v) => v, opts);
   }
 
-  /** Record/replay an MCP tool call. In frozen-tools mode tools are frozen. */
-  tool<T>(name: string, args: unknown, live: () => Promise<T>): Promise<T> {
+  /**
+   * Record/replay an MCP tool call. In frozen-tools mode tools are frozen.
+   * Pass { callId } (e.g. the model's tool_call id) for parallel fan-out:
+   * identity matching survives initiation and completion reordering.
+   */
+  tool<T>(name: string, args: unknown, live: () => Promise<T>, opts: CallOptions = {}): Promise<T> {
     return this.dispatch("mcp", { tool: name }, args, live, this.mcpLive(),
-      (r) => r as T, (v) => v);
+      (r) => r as T, (v) => v, opts);
   }
 
   /** Hash + record the MCP tool schema set so silent schema drift is visible. */
@@ -253,7 +370,11 @@ export interface McpClientLike {
  * schema set into the trace header. Supports both
  * callTool({name, arguments}) and callTool(name, args) shapes.
  */
-export function wrapMcpClient<T extends McpClientLike>(recorder: FlightRecorder, client: T): T {
+export function wrapMcpClient<T extends McpClientLike>(
+  recorder: FlightRecorder,
+  client: T,
+  opts: { identity?: (name: string, args: unknown) => CallOptions | undefined } = {},
+): T {
   // Proxy, not spread: real MCP clients are class instances whose methods
   // live on the prototype (ping, listResources, connect, …). Spreading
   // would silently drop them — caught by the official-SDK smoke test.
@@ -262,7 +383,8 @@ export function wrapMcpClient<T extends McpClientLike>(recorder: FlightRecorder,
     const name = typeof first === "string" ? first : first?.name ?? "unknown";
     const toolArgs = typeof first === "string" ? args[1] : first?.arguments;
     return recorder.tool(name, toolArgs ?? {}, () =>
-      (client.callTool as (...a: unknown[]) => Promise<unknown>)(...args));
+      (client.callTool as (...a: unknown[]) => Promise<unknown>)(...args),
+      opts.identity?.(name, toolArgs ?? {}) ?? {});
   };
   const listTools = client.listTools
     ? async (...args: unknown[]) => {

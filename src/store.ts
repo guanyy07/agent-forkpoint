@@ -9,8 +9,11 @@ export function parseTrace(text: string): Trace {
   const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
   if (lines.length === 0) throw new Error("empty trace");
   const header = JSON.parse(lines[0]!) as TraceHeader;
-  if (header.type !== "header" || header.schemaVersion !== 1) {
-    throw new Error("invalid trace header (expected schemaVersion 1)");
+  if (header.type !== "header") throw new Error("invalid trace header (expected type \"header\")");
+  if (header.schemaVersion !== 1 && header.schemaVersion !== 2) {
+    throw new Error(
+      `unsupported trace schemaVersion ${String(header.schemaVersion)} ` +
+      `(this forkpoint reads 1-2; upgrade agent-forkpoint to read this cassette)`);
   }
   const events = lines.slice(1).map((l, i) => {
     const e = JSON.parse(l) as TraceEvent;
@@ -18,6 +21,20 @@ export function parseTrace(text: string): Trace {
     return e;
   });
   return { header, events };
+}
+
+/**
+ * v1 → v2 migration. v1 recorded completion order only, so start order is
+ * unknowable after the fact: events keep seq as-is, gain endSeq=seq, and
+ * the header is annotated seqSemantics:"completion" rather than pretending
+ * the order was start order. Occurrence-exact replay works either way.
+ */
+export function migrateTrace(trace: Trace): Trace {
+  if (trace.header.schemaVersion === 2) return trace;
+  return {
+    header: { ...trace.header, schemaVersion: 2, seqSemantics: "completion" },
+    events: trace.events.map((e) => ({ ...e, endSeq: e.endSeq ?? e.seq })),
+  };
 }
 
 export function writeTrace(path: string, trace: Trace): void {
