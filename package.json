@@ -56,5 +56,9 @@
   "sideEffects": false,
   "type": "module",
   "types": "dist/src/index.d.ts",
-  "version": "0.4.0"
+  "version": "0.4.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/guanyy07/agent-forkpoint.git"
+  }
 }
