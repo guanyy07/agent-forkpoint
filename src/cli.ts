@@ -8,7 +8,7 @@ import { matrixHtml, matrixMarkdown, matrixReport } from "./matrix.js";
 
 /** Kept in sync with package.json by test/cli-interface.test.ts (the
  * bundled Action has no package.json beside it to read at runtime). */
-const VERSION = "0.4.0";
+const VERSION = "0.5.0";
 
 const HELP = `forkpoint — Pin the tools. Catch the exact turn your agent changed its mind.
 

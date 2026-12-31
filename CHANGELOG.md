@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.4.0 — unreleased (Roadmap Phase 6 hardening)
+## 0.5.0 — unreleased (npm publish pending Trusted Publishing setup; npm latest is 0.4.0)
+
+Post-0.4.0 work (Roadmap Phase 6 hardening and the inspect/verify/report
+APIs below) ships in 0.5.0; the published 0.4.0 predates it.
 
 - Library `writeTrace` now writes atomically (temp + fsync + rename;
   symlinks and permission bits preserved), sharing the CLI's
