@@ -7,7 +7,8 @@ A lightweight record/replay and regression-diff tool for LLM / MCP calls:
 `wrapFetch` and `wrapMcpClient` freeze external interactions into a
 Git-reviewable JSONL cassette; offline replay locates the first divergence
 and blocks write-tool drift. Parallel tool-call fan-out is handled deterministically (see
-Concurrency); streaming is aggregated, not byte-replayed. It does **not** claim absolute determinism — side effects behind
+Concurrency); streaming pull-through preserves TTFT and replay
+keeps the recorded chunk boundaries (see Streaming). It does **not** claim absolute determinism — side effects behind
 tools are frozen at the I/O boundary, not snapshotted.
 
 ## Why
@@ -143,9 +144,20 @@ semantics annotated, never silently redefined.
   parallel group (branch isolation); reuse of one `parentId` for two
   separate parallel groups makes them one group for reorder purposes, so
   keep turn ids unique.
-- Streaming responses are aggregated semantically and re-synthesized on
-  replay (single chunk), not replayed byte-for-byte; recording reads a
-  cloned body, so TTFT-sensitive paths should validate first.
+- Streaming: pull-through recording — the caller gets chunks as they
+  arrive (TTFT preserved), recording happens on consumption, and a
+  caller that breaks/cancels stops the upstream generation instead of
+  letting it bill to completion. The cassette holds what the agent
+  consumed. The event lands when the stream ends/errors/aborts/cancels:
+  `await recorder.flush()` (optionally with a timeout that cancels
+  discarded streams) and check `recorder.pendingCount === 0` before
+  gating on `trace()`. Replay emits the recorded chunk boundaries;
+  chunk timing deltas are opt-in (`streamTiming` /
+  `replayStreamTiming`). Secrets split across chunk boundaries are
+  redacted on the joined text (boundaries sacrificed when that fires).
+  Legacy cassettes without recorded chunks get provider-shaped
+  synthesis (Anthropic event sequence vs OpenAI deltas), and fail
+  closed if they recorded tool-call input that synthesis would drop.
 - Tool side effects are frozen at the I/O boundary only — a frozen
   `search` does not freeze the database behind it.
 - `wrapFetch` covers fetch-based SDKs (OpenAI-compatible, Anthropic);
@@ -181,14 +193,14 @@ Real published SDKs (devDependencies only; zero runtime deps), against
 local mock endpoints / in-memory transport, no real keys:
 
 - `openai` 7.83.0 — chat completions + streaming, record → replay
-- `@anthropic-ai/sdk` 1.25.0 — messages, record → replay
+- `@anthropic-ai/sdk` 1.25.0 — messages + streaming, record → replay
 - `@modelcontextprotocol/sdk` 1.32.3 — real Client/Server over
   InMemoryTransport, frozen-tools replay, drifted write fails closed
 
 ## Status
 
 `0.3.0` in development (Phase 2 of [docs/ROADMAP.md](docs/ROADMAP.md):
-concurrency determinism; streaming fidelity next). Source is public at
+concurrency determinism + streaming fidelity). Source is public at
 [github.com/guanyy07/agent-forkpoint](https://github.com/guanyy07/agent-forkpoint);
 npm publish pending owner account. Package name `agent-flight-recorder`
 was already taken on npm, hence **agent-forkpoint** (the fork point is

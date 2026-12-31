@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { canonical, differingPaths, fingerprint, prepare, aggregateSSE, sha256 } from "./normalize.js";
+import { canonical, differingPaths, fingerprint, prepare, aggregateSSE, redactValue, sha256 } from "./normalize.js";
 import type { CallOptions, EventKind, Mode, RecorderOptions, Trace, TraceEvent, TraceHeader } from "./types.js";
 
 export class ReplayMissError extends Error {
@@ -36,6 +36,25 @@ function identityKey(parentId: string | undefined, callId: string, attempt: numb
   return `${parentId ?? ""}\0${callId}\0${attempt}`;
 }
 
+interface CallContext {
+  kind: EventKind;
+  label: { tool?: string; model?: string };
+  startSeq: number;
+  prepared: unknown;
+  matchKey: string;
+  occurrence: number;
+  parentId: string | undefined;
+  callId: string | undefined;
+  attempt: number | undefined;
+  identity: Partial<TraceEvent>;
+  implicitAttemptKey: string | undefined;
+  started: number;
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError");
+}
+
 export class FlightRecorder {
   readonly mode: Mode;
   private opts: RecorderOptions;
@@ -56,6 +75,7 @@ export class FlightRecorder {
   private attemptCounters = new Map<string, number>();
   private identityInFlight = new Set<string>();
   private als = new AsyncLocalStorage<ScopeContext>();
+  private pendingStreams = new Set<{ done: Promise<void>; cancel: () => void }>();
 
   constructor(opts: RecorderOptions) {
     this.mode = opts.mode;
@@ -95,7 +115,39 @@ export class FlightRecorder {
       ...(this.opts.toolSchemasHash ? { toolSchemasHash: this.opts.toolSchemasHash } : {}),
       ...(this.opts.systemPromptHash ? { systemPromptHash: this.opts.systemPromptHash } : {}),
       ...(this.opts.gitSha ? { gitSha: this.opts.gitSha } : {}),
+      ...(this.opts.dirtyTreeHash ? { dirtyTreeHash: this.opts.dirtyTreeHash } : {}),
     };
+  }
+
+  /** Streams started but not yet landed in the trace. Assert 0 before gating on trace(). */
+  get pendingCount(): number { return this.pendingStreams.size; }
+
+  /**
+   * Wait for in-flight stream recordings to land in the trace. With
+   * timeoutMs, streams still pending after the deadline are cancelled
+   * upstream and recorded as aborted (a caller that discarded the body
+   * must not hang CI forever).
+   */
+  async flush(timeoutMs?: number): Promise<void> {
+    if (timeoutMs === undefined) {
+      while (this.pendingStreams.size > 0) {
+        await Promise.allSettled([...this.pendingStreams].map((p) => p.done));
+      }
+      return;
+    }
+    const deadline = Date.now() + timeoutMs;
+    while (this.pendingStreams.size > 0) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        for (const p of [...this.pendingStreams]) p.cancel();
+        await Promise.allSettled([...this.pendingStreams].map((p) => p.done));
+        break;
+      }
+      await Promise.race([
+        Promise.allSettled([...this.pendingStreams].map((p) => p.done)),
+        new Promise((r) => setTimeout(r, remaining)),
+      ]);
+    }
   }
 
   trace(): Trace {
@@ -129,18 +181,14 @@ export class FlightRecorder {
   private llmLive(): boolean { return this.mode === "record" || this.mode === "frozen-tools"; }
   private mcpLive(): boolean { return this.mode === "record" || this.mode === "mock-llm"; }
 
-  private async dispatch<T>(
+  private beginCall(
     kind: EventKind,
     label: { tool?: string; model?: string },
     request: unknown,
-    live: () => Promise<T>,
-    liveEnabled: boolean,
-    decode: (recorded: unknown) => T,
-    encode: (value: T) => unknown,
-    callOpts: CallOptions = {},
-  ): Promise<T> {
-    // Everything up to the first await runs synchronously in call order,
-    // so startSeq/occurrence/attempt reflect initiation, not completion.
+    callOpts: CallOptions,
+  ): CallContext {
+    // Everything here runs synchronously in call order, so
+    // startSeq/occurrence/attempt reflect initiation, not completion.
     const startSeq = this.nextStartSeq++;
     const prepared = prepare(request, this.opts);
     const matchKey = fingerprint({ kind, tool: label.tool ?? null, request: prepared });
@@ -175,83 +223,278 @@ export class FlightRecorder {
       ...(parentId !== undefined ? { parentId } : {}),
       ...(parallelGroupId !== undefined ? { parallelGroupId } : {}),
     };
-    const started = Date.now();
+    return {
+      kind, label, startSeq, prepared, matchKey, occurrence,
+      parentId, callId, attempt, identity, implicitAttemptKey,
+      started: Date.now(),
+    };
+  }
 
-    if (!liveEnabled) {
-      let recorded: TraceEvent | undefined;
-      if (callId !== undefined && this.baselineHasIdentity) {
-        const q = this.byIdentity.get(identityKey(parentId, callId, attempt ?? 0)) ?? [];
-        recorded = q.shift();
-        if (!recorded) {
-          if (implicitAttemptKey) this.identityInFlight.delete(implicitAttemptKey);
-          throw new ReplayMissError(kind, label.tool, prepared, this.baselineEvents,
-            `Identity (parentId=${parentId ?? "-"}, callId=${callId}, attempt=${attempt ?? 0}) is not in the baseline; not falling back to occurrence matching.`);
-        }
-        this.byOccurrence.delete(`${recorded.matchKey}\0${recorded.occurrence}`);
-        if (recorded.matchKey !== matchKey) {
-          if (implicitAttemptKey) this.identityInFlight.delete(implicitAttemptKey);
-          throw new ReplayMissError(kind, label.tool, prepared, [recorded],
-            `Identity (parentId=${parentId ?? "-"}, callId=${callId}, attempt=${attempt ?? 0}) matched but its arguments drifted.`);
-        }
-      } else {
-        // No callId, or a legacy baseline with no identity events at all:
-        // exact-occurrence matching (initiation jitter without callId can
-        // still swap identical calls — pass callId to pin identity).
-        const k = `${matchKey}\0${occurrence}`;
-        recorded = this.byOccurrence.get(k);
-        if (recorded) this.byOccurrence.delete(k);
-        if (!recorded) {
-          if (implicitAttemptKey) this.identityInFlight.delete(implicitAttemptKey);
-          throw new ReplayMissError(kind, label.tool, prepared, this.baselineEvents);
-        }
+  private endImplicit(ctx: CallContext): void {
+    if (ctx.implicitAttemptKey) this.identityInFlight.delete(ctx.implicitAttemptKey);
+  }
+
+  private matchBaseline(ctx: CallContext): TraceEvent {
+    const { kind, label, prepared, matchKey, occurrence, parentId, callId, attempt } = ctx;
+    let recorded: TraceEvent | undefined;
+    if (callId !== undefined && this.baselineHasIdentity) {
+      const q = this.byIdentity.get(identityKey(parentId, callId, attempt ?? 0)) ?? [];
+      recorded = q.shift();
+      if (!recorded) {
+        this.endImplicit(ctx);
+        throw new ReplayMissError(kind, label.tool, prepared, this.baselineEvents,
+          `Identity (parentId=${parentId ?? "-"}, callId=${callId}, attempt=${attempt ?? 0}) is not in the baseline; not falling back to occurrence matching.`);
       }
-      this.events.push({
-        type: "event", seq: startSeq, startSeq, endSeq: this.nextEndSeq++, kind,
-        ...(label.tool ? { tool: label.tool } : {}),
-        ...(label.model ? { model: label.model } : {}),
-        matchKey, occurrence, ...identity, request: prepared, response: recorded.response,
-        status: recorded.status, durationMs: 0, replayed: true,
-        ...(recorded.usage ? { usage: recorded.usage } : {}),
-      });
-      if (implicitAttemptKey) this.identityInFlight.delete(implicitAttemptKey);
+      this.byOccurrence.delete(`${recorded.matchKey}\0${recorded.occurrence}`);
+      if (recorded.matchKey !== matchKey) {
+        this.endImplicit(ctx);
+        throw new ReplayMissError(kind, label.tool, prepared, [recorded],
+          `Identity (parentId=${parentId ?? "-"}, callId=${callId}, attempt=${attempt ?? 0}) matched but its arguments drifted.`);
+      }
+    } else {
+      // No callId, or a legacy baseline with no identity events at all:
+      // exact-occurrence matching (initiation jitter without callId can
+      // still swap identical calls — pass callId to pin identity).
+      const k = `${matchKey}\0${occurrence}`;
+      recorded = this.byOccurrence.get(k);
+      if (recorded) this.byOccurrence.delete(k);
+      if (!recorded) {
+        this.endImplicit(ctx);
+        throw new ReplayMissError(kind, label.tool, prepared, this.baselineEvents);
+      }
+    }
+    return recorded;
+  }
+
+  private pushReplay(ctx: CallContext, recorded: TraceEvent): void {
+    this.events.push({
+      type: "event", seq: ctx.startSeq, startSeq: ctx.startSeq, endSeq: this.nextEndSeq++,
+      kind: ctx.kind,
+      ...(ctx.label.tool ? { tool: ctx.label.tool } : {}),
+      ...(ctx.label.model ? { model: ctx.label.model } : {}),
+      matchKey: ctx.matchKey, occurrence: ctx.occurrence, ...ctx.identity,
+      request: ctx.prepared, response: recorded.response,
+      status: recorded.status, durationMs: 0, replayed: true,
+      ...(recorded.usage ? { usage: recorded.usage } : {}),
+    });
+    this.endImplicit(ctx);
+  }
+
+  private pushLive(ctx: CallContext, response: unknown, status: TraceEvent["status"]): void {
+    const prepared = prepare(response, this.opts);
+    this.events.push({
+      type: "event", seq: ctx.startSeq, startSeq: ctx.startSeq, endSeq: this.nextEndSeq++,
+      kind: ctx.kind,
+      ...(ctx.label.tool ? { tool: ctx.label.tool } : {}),
+      ...(ctx.label.model ? { model: ctx.label.model } : {}),
+      matchKey: ctx.matchKey, occurrence: ctx.occurrence, ...ctx.identity,
+      request: ctx.prepared, response: prepared,
+      status, durationMs: Date.now() - ctx.started,
+      ...(status === "ok" ? usageOf(prepared) : {}),
+    });
+  }
+
+  private async dispatch<T>(
+    kind: EventKind,
+    label: { tool?: string; model?: string },
+    request: unknown,
+    live: () => Promise<T>,
+    liveEnabled: boolean,
+    decode: (recorded: unknown) => T,
+    encode: (value: T) => unknown,
+    callOpts: CallOptions = {},
+  ): Promise<T> {
+    const ctx = this.beginCall(kind, label, request, callOpts);
+    if (!liveEnabled) {
+      const recorded = this.matchBaseline(ctx);
+      this.pushReplay(ctx, recorded);
       if (recorded.status === "error") {
         const msg = (recorded.response as { error?: string } | null)?.error ?? "recorded error";
         throw new Error(msg);
       }
+      if (recorded.status === "aborted") {
+        throw new DOMException("The operation was aborted", "AbortError");
+      }
       return decode(recorded.response);
     }
 
-    if (this.inFlight.has(matchKey) && callId === undefined && !this.warnedConcurrent.has(matchKey)) {
-      this.warnedConcurrent.add(matchKey);
+    if (this.inFlight.has(ctx.matchKey) && ctx.callId === undefined && !this.warnedConcurrent.has(ctx.matchKey)) {
+      this.warnedConcurrent.add(ctx.matchKey);
       console.warn("[forkpoint] concurrent identical calls without callId: matching is by start occurrence; initiation jitter can swap them — pass { callId } to pin identity");
     }
-    this.inFlight.add(matchKey);
+    this.inFlight.add(ctx.matchKey);
     try {
       const value = await live();
-      const response = prepare(encode(value), this.opts);
-      this.events.push({
-        type: "event", seq: startSeq, startSeq, endSeq: this.nextEndSeq++, kind,
-        ...(label.tool ? { tool: label.tool } : {}),
-        ...(label.model ? { model: label.model } : {}),
-        matchKey, occurrence, ...identity, request: prepared, response,
-        status: "ok", durationMs: Date.now() - started,
-        ...usageOf(response),
-      });
+      this.pushLive(ctx, encode(value), "ok");
       return value;
     } catch (err) {
-      this.events.push({
-        type: "event", seq: startSeq, startSeq, endSeq: this.nextEndSeq++, kind,
-        ...(label.tool ? { tool: label.tool } : {}),
-        ...(label.model ? { model: label.model } : {}),
-        matchKey, occurrence, ...identity, request: prepared,
-        response: { error: err instanceof Error ? err.message : String(err) },
-        status: "error", durationMs: Date.now() - started,
-      });
+      const aborted = isAbortError(err);
+      this.pushLive(ctx,
+        { error: err instanceof Error ? err.message : String(err) },
+        aborted ? "aborted" : "error");
       throw err;
     } finally {
-      this.inFlight.delete(matchKey);
-      if (implicitAttemptKey) this.identityInFlight.delete(implicitAttemptKey);
+      this.inFlight.delete(ctx.matchKey);
+      this.endImplicit(ctx);
     }
+  }
+
+  /**
+   * Streaming LLM fetch (used by wrapFetch). Live modes pull through:
+   * the caller receives chunks as they arrive (TTFT is never blocked on
+   * recording) and recording happens on consumption; the event lands in
+   * the trace when the stream ends, errors, aborts, or is cancelled —
+   * await flush() (and check pendingCount) before gating on trace().
+   * Replay modes emit the recorded chunk boundaries; a recorded abort
+   * replays as partial chunks + stream error.
+   */
+  async llmFetchStream(
+    request: { url: string; headers?: Record<string, string>; body?: unknown },
+    liveFetch: () => Promise<Response>,
+    signal?: AbortSignal | null,
+  ): Promise<Response> {
+    const model = (request.body as { model?: string } | null)?.model;
+    const ctx = this.beginCall("llm", model ? { model } : {}, request, {});
+    if (!this.llmLive()) {
+      const recorded = this.matchBaseline(ctx);
+      this.pushReplay(ctx, recorded);
+      if (recorded.status === "error") {
+        const msg = (recorded.response as { error?: string } | null)?.error ?? "recorded error";
+        throw new Error(msg);
+      }
+      return replayStreamResponse(recorded, request, this.opts.replayStreamTiming === true);
+    }
+    let res: Response;
+    try {
+      res = await liveFetch();
+    } catch (err) {
+      const aborted = signal?.aborted === true || isAbortError(err);
+      this.pushLive(ctx,
+        { error: err instanceof Error ? err.message : String(err) },
+        aborted ? "aborted" : "error");
+      this.endImplicit(ctx);
+      throw err;
+    }
+    if (!res.body) {
+      const text = await res.text().catch(() => "");
+      this.pushLive(ctx, { status: res.status, payload: parseMaybeJson(text) }, "ok");
+      this.endImplicit(ctx);
+      return new Response(text, { status: res.status, headers: res.headers });
+    }
+    const status = res.status;
+    const contentType = res.headers.get("content-type") ?? "";
+    const headers = new Headers(res.headers);
+    // Body is already decoded by fetch; forwarding encoding/length
+    // headers would contradict the bytes the caller actually reads.
+    headers.delete("content-encoding");
+    headers.delete("content-length");
+    headers.delete("transfer-encoding");
+    return new Response(
+      this.pullThroughStream(ctx, res.body, status, contentType, signal, res.headers),
+      { status, statusText: res.statusText, headers });
+  }
+
+  /**
+   * Pull-driven passthrough (not tee): recording happens as the caller
+   * consumes, so a caller that breaks/cancels stops the upstream
+   * generation instead of letting it run (and bill) to completion, and
+   * the cassette holds what the agent actually consumed. The event
+   * lands when the stream ends, errors, aborts, or is cancelled.
+   */
+  private pullThroughStream(
+    ctx: CallContext,
+    body: ReadableStream<Uint8Array>,
+    httpStatus: number,
+    contentType: string,
+    signal: AbortSignal | null | undefined,
+    headers: Headers,
+  ): ReadableStream<Uint8Array> {
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    const chunks: string[] = [];
+    const delays: number[] = [];
+    let last = Date.now();
+    let settled = false;
+    let resolveDone!: () => void;
+    const done = new Promise<void>((r) => { resolveDone = r; });
+    const entry = {
+      done,
+      cancel: () => {
+        finish(new Error("forkpoint flush timeout"), true);
+        void reader.cancel(new Error("forkpoint flush timeout")).catch(() => {});
+      },
+    };
+    this.pendingStreams.add(entry);
+
+    const finish = (failure: unknown, cancelled: boolean) => {
+      if (settled) return;
+      settled = true;
+      const tail = decoder.decode();
+      if (tail) chunks.push(tail);
+      let raw = chunks.join("");
+      // Redact on the joined text first: a secret split across chunk
+      // boundaries is invisible to per-chunk redaction. If redaction
+      // changed anything, chunk boundaries are sacrificed (single
+      // chunk) rather than leaking secret fragments.
+      let storedChunks = chunks;
+      if (this.opts.redact !== false) {
+        const redacted = redactValue(raw) as string;
+        if (redacted !== raw) { raw = redacted; storedChunks = [redacted]; }
+      }
+      const isSse = contentType.includes("text/event-stream") || /^\s*(event:|data:)/.test(raw);
+      const parsed = parseMaybeJson(raw);
+      const agg = isSse ? aggregateSSE(raw) : undefined;
+      const payload: Record<string, unknown> = isSse
+        ? { sse: agg, raw, chunks: storedChunks }
+        : parsed !== null && typeof parsed === "object"
+          ? { ...asRecord(parsed), chunks: storedChunks }
+          : { rawText: raw, contentType, chunks: storedChunks };
+      if (this.opts.streamTiming) payload["chunkDelaysMs"] = delays;
+      const aborted = cancelled || signal?.aborted === true || isAbortError(failure);
+      const inlineError = agg?.error;
+      if (failure !== undefined && !aborted) {
+        payload["error"] = failure instanceof Error ? failure.message : String(failure);
+      } else if (inlineError !== undefined) {
+        payload["error"] = inlineError;
+      }
+      this.pushLive(ctx, { status: httpStatus, headers: replayHeaders(headers), payload },
+        aborted ? "aborted"
+          : failure !== undefined || inlineError !== undefined ? "error"
+          : "ok");
+      this.endImplicit(ctx);
+      this.pendingStreams.delete(entry);
+      resolveDone();
+    };
+
+    let reading = false;
+    return new ReadableStream<Uint8Array>({
+      pull: async (controller) => {
+        if (reading || settled) return;
+        reading = true;
+        try {
+          const { done: eof, value } = await reader.read();
+          if (eof) {
+            finish(undefined, false);
+            controller.close();
+            return;
+          }
+          const now = Date.now();
+          delays.push(now - last);
+          last = now;
+          chunks.push(decoder.decode(value, { stream: true }));
+          controller.enqueue(value);
+        } catch (err) {
+          finish(err, false);
+          controller.error(err);
+        } finally {
+          reading = false;
+        }
+      },
+      cancel: async (reason) => {
+        finish(reason, true);
+        await reader.cancel(reason).catch(() => {});
+      },
+    });
   }
 
   /** Record/replay an LLM call. In frozen-tools mode the LLM stays live. */
@@ -280,7 +523,11 @@ export class FlightRecorder {
 }
 
 function usageOf(response: unknown): { usage?: { inputTokens?: number; outputTokens?: number } } {
-  const u = (response as { usage?: Record<string, number> } | null)?.usage;
+  const r = response as {
+    usage?: Record<string, number>;
+    payload?: { usage?: Record<string, number>; sse?: { usage?: Record<string, number> } };
+  } | null;
+  const u = r?.usage ?? r?.payload?.usage ?? r?.payload?.sse?.usage;
   if (!u) return {};
   const input = u["prompt_tokens"] ?? u["input_tokens"];
   const output = u["completion_tokens"] ?? u["output_tokens"];
@@ -293,8 +540,10 @@ const LLM_URL = /(chat\/completions|messages|generateContent|responses|completio
 
 /**
  * Wrap fetch: LLM endpoints are recorded/replayed by request fingerprint.
- * Non-LLM requests pass through untouched. Replay synthesizes the recorded
- * JSON (or a single-chunk SSE stream when the request asked for streaming).
+ * Non-LLM requests pass through untouched. Streaming requests tee the
+ * body (caller gets chunks as they arrive; recording happens on the
+ * other branch) and replay with the recorded chunk boundaries.
+ * Non-streaming replay synthesizes the recorded JSON.
  */
 export function wrapFetch(recorder: FlightRecorder, fetchFn: FetchFn): FetchFn {
   return async (input, init) => {
@@ -308,35 +557,152 @@ export function wrapFetch(recorder: FlightRecorder, fetchFn: FetchFn): FetchFn {
     const headers = relevantHeaders(init?.headers ?? (input instanceof Request ? input.headers : undefined));
     const request = { url: stripQuery(url), method: init?.method ?? "POST", headers, body };
     const streaming = (body as { stream?: boolean } | null)?.stream === true;
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+
+    if (streaming) {
+      return recorder.llmFetchStream(request, () => fetchFn(input, init), signal);
+    }
 
     const recorded = await recorder.llm(request, async () => {
       const res = await fetchFn(input, init);
       const text = await res.clone().text();
-      let parsed: unknown = text;
-      try { parsed = JSON.parse(text); } catch { /* keep text */ }
-      const payload = streaming && typeof parsed === "string"
-        ? { sse: aggregateSSE(parsed), raw: parsed }
-        : parsed;
-      return { status: res.status, payload, __live: res } as unknown;
+      return { status: res.status, payload: parseMaybeJson(text), __live: res } as unknown;
     });
 
     const rec = recorded as { status?: number; payload?: unknown; __live?: Response };
     if (rec.__live instanceof Response) return rec.__live;
-    if (streaming) {
-      const agg = (rec.payload as { sse?: { content: string } } | null)?.sse;
-      const fallback = (rec.payload as { choices?: Array<{ message?: { content?: string } }> } | null)
-        ?.choices?.[0]?.message?.content;
-      const content = agg?.content ?? fallback;
-      if (content === undefined) throw new Error("recorded response has no streamable content; refusing to synthesize an empty SSE stream");
-      const chunk = JSON.stringify({ choices: [{ delta: { content } }] });
-      return new Response(`data: ${chunk}\n\ndata: [DONE]\n\n`, {
-        status: rec.status ?? 200, headers: { "content-type": "text/event-stream" },
-      });
-    }
     return new Response(JSON.stringify(rec.payload ?? null), {
       status: rec.status ?? 200, headers: { "content-type": "application/json" },
     });
   };
+}
+
+/** Response headers worth replaying; credentials/cookies never stored. */
+function replayHeaders(headers?: Headers): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headers) return out;
+  for (const k of ["x-request-id", "request-id", "anthropic-ratelimit-requests-remaining"]) {
+    const v = headers.get(k);
+    if (v) out[k] = v;
+  }
+  return out;
+}
+
+function parseMaybeJson(text: string): unknown {
+  try { return JSON.parse(text); } catch { return text; }
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : { body: value };
+}
+
+interface RecordedStreamPayload {
+  sse?: { content: string; chunks: number; toolInputJson?: string };
+  raw?: string;
+  chunks?: string[];
+  chunkDelaysMs?: number[];
+  rawText?: string;
+  contentType?: string;
+  choices?: Array<{ message?: { content?: string } }>;
+  content?: Array<{ type?: string; text?: string }>;
+}
+
+/**
+ * Build the replay Response for a recorded streaming call. Recorded
+ * chunk boundaries replay exactly; legacy cassettes without chunks get
+ * provider-shaped synthesis (Anthropic event sequence vs OpenAI deltas)
+ * that real SDK stream parsers accept. A recorded abort emits the
+ * partial chunks, then errors the stream like the live abort did.
+ */
+function replayStreamResponse(
+  recorded: TraceEvent,
+  request: { url: string; headers?: Record<string, string>; body?: unknown },
+  replayTiming: boolean,
+): Response {
+  const rec = recorded.response as {
+    status?: number; headers?: Record<string, string>; payload?: RecordedStreamPayload;
+  } | null;
+  const payload = rec?.payload ?? {};
+  const httpStatus = rec?.status ?? 200;
+  if (payload.rawText !== undefined) {
+    return new Response(payload.rawText, {
+      status: httpStatus,
+      headers: { "content-type": payload.contentType ?? "text/plain", ...rec?.headers },
+    });
+  }
+  if (payload.sse === undefined && payload.chunks === undefined && payload.raw === undefined) {
+    // Recorded non-SSE response to a streaming request (e.g. HTTP error
+    // JSON): replay it as-is so SDK error handling sees the same shape.
+    return new Response(JSON.stringify(payload), {
+      status: httpStatus, headers: { "content-type": "application/json" },
+    });
+  }
+  const chunks = payload.chunks ?? (payload.raw !== undefined ? [payload.raw] : synthesizeChunks(payload, request));
+  const delays = replayTiming ? payload.chunkDelaysMs : undefined;
+  const aborted = recorded.status === "aborted";
+  const encoder = new TextEncoder();
+  let i = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (i < chunks.length) {
+        const delay = delays?.[i];
+        if (delay !== undefined && delay > 0) {
+          await new Promise((r) => setTimeout(r, Math.min(delay, 1000)));
+        }
+        controller.enqueue(encoder.encode(chunks[i]!));
+        i++;
+        return;
+      }
+      if (aborted) {
+        controller.error(new DOMException("The operation was aborted", "AbortError"));
+      } else {
+        controller.close();
+      }
+    },
+  });
+  return new Response(stream, {
+    status: httpStatus, headers: { "content-type": "text/event-stream", ...rec?.headers },
+  });
+}
+
+function synthesizeChunks(
+  payload: RecordedStreamPayload,
+  request: { url: string; headers?: Record<string, string>; body?: unknown },
+): string[] {
+  if (payload.sse?.toolInputJson !== undefined) {
+    throw new Error(
+      "legacy cassette recorded tool-call input but no stream chunks; " +
+      "refusing to synthesize a text-only stream that would silently drop the tool call");
+  }
+  const content = payload.sse?.content
+    ?? payload.choices?.[0]?.message?.content
+    ?? payload.content?.find((c) => c.type === "text")?.text;
+  if (content === undefined) {
+    throw new Error("recorded response has no streamable content; refusing to synthesize an empty SSE stream");
+  }
+  const model = (request.body as { model?: string } | null)?.model ?? "replay";
+  const anthropic = /\/messages(\?|$)/.test(request.url) || request.headers?.["anthropic-version"] !== undefined;
+  if (anthropic) {
+    const ev = (type: string, data: unknown) => `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
+    return [
+      ev("message_start", { type: "message_start", message: { id: "msg_replay", type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } }),
+      ev("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+      ev("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: content } }),
+      ev("content_block_stop", { type: "content_block_stop", index: 0 }),
+      ev("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 0 } }),
+      ev("message_stop", { type: "message_stop" }),
+    ];
+  }
+  const chunk = (delta: unknown, finish: string | null = null) =>
+    `data: ${JSON.stringify({ id: "chatcmpl-replay", object: "chat.completion.chunk", model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+  return [
+    chunk({ role: "assistant", content: "" }),
+    chunk({ content }),
+    chunk({}, "stop"),
+    "data: [DONE]\n\n",
+  ];
 }
 
 function stripQuery(url: string): string {

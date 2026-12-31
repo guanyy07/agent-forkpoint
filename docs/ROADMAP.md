@@ -99,14 +99,19 @@ Goal: remove the "serial, mostly non-streaming" caveat.
 - Acceptance: parallel-tool-call agent records and replays deterministically
       across 100 shuffled runs. ✅ (test/concurrency.test.ts)
 
-### 2.2 Streaming fidelity
-- [ ] SSE tee recording: preserve TTFT and abort semantics; record chunk
+### 2.2 Streaming fidelity ✅ (2026-12-31)
+- [x] SSE pull-through recording (tee rejected in design review:
+      eager branch keeps billing after caller cancel): preserve TTFT
+      and abort semantics; record chunk
       boundaries + timing deltas (optional, off by default).
-- [ ] Replay synthesized chunks that real SDK stream parsers accept
+- [x] Replay synthesized chunks that real SDK stream parsers accept
       (OpenAI + Anthropic event shapes, not just OpenAI delta).
-- [ ] Abort mid-stream recorded as `status: "aborted"` and replayed as abort.
+- [x] Abort mid-stream recorded as `status: "aborted"` and replayed as abort.
 - Acceptance: streaming smoke tests assert first-chunk latency is not
-  blocked on full-body read.
+  blocked on full-body read. ✅ (test/streaming.test.ts: TTFT gate,
+  chunk-boundary replay, abort partial + replay error, Anthropic SDK
+  streaming record→replay, HTTP-error/HTML non-SSE replay, diff ignores
+  chunk boundaries but not ok-vs-aborted)
 
 ### 2.3 Cassette schema v2 + migration ✅ (2026-12-31, with 2.1)
 - [x] Versioned header, `forkpoint migrate` v1→v2, forward-compat errors
@@ -115,7 +120,7 @@ Goal: remove the "serial, mostly non-streaming" caveat.
 
 ---
 
-## Phase 3 — Stateful tools: snapshot hooks (v0.4) ⬜
+## Phase 3 — Stateful tools: snapshot hooks (v0.4) 🧊 evidence-gated; lite fingerprint ✅
 
 Goal: frozen I/O is not enough when the tool mutates a workspace; make the
 *state* part of the trajectory.
@@ -123,8 +128,9 @@ Goal: frozen I/O is not enough when the tool mutates a workspace; make the
 - [ ] Filesystem snapshot hook: content-addressed tree hash before/after
       write tools (ignore rules à la `.gitignore` + size caps), diff shows
       *which files* forked, not just which args.
-- [ ] Git snapshot hook: `HEAD` + dirty-tree hash in header; optional
-      worktree checkpoint restore for `mock-llm` server regression.
+- [x] Git fingerprint (lite, per amendment 3): `captureGitFingerprint()`
+      puts `HEAD` + dirty-tree hash in the header. Worktree checkpoint
+      restore stays evidence-gated with the rest of Phase 3.
 - [ ] Snapshot providers are plugins (Phase 5 interface, dogfooded early);
       core ships `fs` and `git` providers, both opt-in.
 - [ ] Redaction applies to snapshot manifests (paths can leak secrets too).
@@ -133,27 +139,24 @@ Goal: frozen I/O is not enough when the tool mutates a workspace; make the
 
 ---
 
-## Phase 4 — Trajectory bisect & regression matrix (v0.5) ⬜
+## Phase 4 — Trajectory bisect & regression matrix (v0.5) 🚧
 
 Goal: from "it forked" to "this change forked it, on these models".
 
-### 4.1 Trajectory bisect
-- [ ] `forkpoint bisect`: given good/bad cassettes (or a prompt/config
-      range), binary-search the first diverging step/change; reuse diff
-      engine, cache verdicts by fingerprint.
-- [ ] Works over git history of prompts/configs (`--range HEAD~10..HEAD`)
-      with frozen tools, so each step is near-zero cost.
-- Acceptance: fixture with a known culprit commit is found in ⌈log₂n⌉ runs.
+### 4.1 Trajectory bisect ✅ as recipe (amendment 4)
+- [x] No subsystem: `git bisect run` + `forkpoint diff --fail-on fatal`
+      with a frozen-tools candidate recorder. Recipe + caveats in
+      docs/RECIPES.md.
 
-### 4.2 Multi-model regression matrix
-- [ ] `forkpoint matrix`: same baseline, N model/prompt variants,
-      frozen tools; table of verdicts + first-fork step per variant,
-      Markdown for PRs, JSON for dashboards.
-- [ ] Cost accounting per variant (usage already in cassette); budget cap
-      that stops the matrix instead of surprising the bill.
-- [ ] Parallel execution with per-variant isolation; deterministic report
-      ordering regardless of completion order.
-- Acceptance: 3-model matrix on the demo agent; report stable across runs.
+### 4.2 Multi-model regression matrix ✅ (2026-12-31, recorded-trace form)
+- [x] `forkpoint matrix <baseline> <label=candidate>...`: verdicts +
+      first-fork step per variant, Markdown for PRs, `--json` for
+      dashboards. Warn-only by default (amendment 5); `--fail-on` opt-in.
+- [x] Cost accounting per variant from cassette usage (tokens + Δ%).
+      Budget caps belong to the harness that *runs* variants; matrix
+      compares recorded traces and never calls a model.
+- [x] Deterministic report ordering = input order.
+- Acceptance: matrix unit tests (verdict/first-fork/token-delta/order). ✅
 
 ---
 

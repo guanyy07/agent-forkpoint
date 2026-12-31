@@ -149,11 +149,13 @@ test("wrapFetch streaming: SSE aggregated on record, synthesized on replay", asy
   const fakeFetch = async () => new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
   const rec = new FlightRecorder({ mode: "record" });
   const body = JSON.stringify({ model: "m1", stream: true, messages: [] });
-  await wrapFetch(rec, fakeFetch as never)("https://api.openai.com/v1/chat/completions", { method: "POST", body });
+  const live = await wrapFetch(rec, fakeFetch as never)("https://api.openai.com/v1/chat/completions", { method: "POST", body });
+  assert.match(await live.text(), /"he"/);
+  await rec.flush();
   const replay = new FlightRecorder({ mode: "strict-replay", baseline: rec.trace() });
   const res = await wrapFetch(replay, fakeFetch as never)(
     "https://api.openai.com/v1/chat/completions", { method: "POST", body });
-  assert.match(await res.text(), /hello/);
+  assert.match(await res.text(), /"llo"/);
 });
 
 test("wrapMcpClient: callTool shapes + listTools schema hash", async () => {

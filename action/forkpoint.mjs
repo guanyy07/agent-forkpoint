@@ -30,6 +30,28 @@ function scanSecrets(text) {
 
 // src/diff.ts
 var WRITE_HINT = /(write|delete|remove|create|update|insert|send|exec|run|push|deploy|transfer|pay)/i;
+function semanticResponse(response) {
+  if (response === null || typeof response !== "object") return response;
+  const r = response;
+  const payload = r["payload"];
+  if (payload && typeof payload === "object" && "sse" in payload) {
+    const sse = payload["sse"];
+    return {
+      status: r["status"],
+      sse: {
+        content: sse["content"],
+        ...sse["toolInputJson"] !== void 0 ? { toolInputJson: sse["toolInputJson"] } : {},
+        ...sse["finishReason"] !== void 0 ? { finishReason: sse["finishReason"] } : {}
+      }
+    };
+  }
+  if (payload && typeof payload === "object" && ("chunks" in payload || "rawText" in payload)) {
+    const { chunks: _c, chunkDelaysMs: _d, usage: _u, ...rest } = payload;
+    return { status: r["status"], payload: rest };
+  }
+  if ("usage" in r) return { ...r, usage: void 0 };
+  return response;
+}
 function label(e) {
   return e.kind === "mcp" ? `mcp:${e.tool ?? "?"}` : `${e.kind}:${e.model ?? "?"}`;
 }
@@ -39,7 +61,18 @@ function alignKey(e) {
 function identityKey(e) {
   return e.callId === void 0 ? null : `${e.parentId ?? ""}\0${e.callId}\0${e.attempt ?? 0}`;
 }
-function lcsPairs(a, b) {
+function lcsPairs(a0, b0) {
+  let lo = 0;
+  while (lo < a0.length && lo < b0.length && alignKey(a0[lo]) === alignKey(b0[lo])) lo++;
+  let hiA = a0.length, hiB = b0.length;
+  while (hiA > lo && hiB > lo && alignKey(a0[hiA - 1]) === alignKey(b0[hiB - 1])) {
+    hiA--;
+    hiB--;
+  }
+  const head = Array.from({ length: lo }, (_, i2) => [i2, i2]);
+  const tail = [];
+  for (let i2 = hiA, j2 = hiB; i2 < a0.length; i2++, j2++) tail.push([i2, j2]);
+  const a = a0.slice(lo, hiA), b = b0.slice(lo, hiB);
   const n = a.length, m = b.length;
   const dp = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
   for (let i2 = n - 1; i2 >= 0; i2--) {
@@ -47,16 +80,17 @@ function lcsPairs(a, b) {
       dp[i2][j2] = alignKey(a[i2]) === alignKey(b[j2]) ? dp[i2 + 1][j2 + 1] + 1 : Math.max(dp[i2 + 1][j2], dp[i2][j2 + 1]);
     }
   }
-  const pairs = [];
+  const pairs = [...head];
   let i = 0, j = 0;
   while (i < n && j < m) {
     if (alignKey(a[i]) === alignKey(b[j])) {
-      pairs.push([i, j]);
+      pairs.push([lo + i, lo + j]);
       i++;
       j++;
     } else if (dp[i + 1][j] >= dp[i][j + 1]) i++;
     else j++;
   }
+  pairs.push(...tail);
   return pairs;
 }
 function diffTraces(a, b, opts = {}) {
@@ -111,7 +145,7 @@ function diffTraces(a, b, opts = {}) {
   for (const [x, y] of pairs) {
     const ea = a.events[x], eb = b.events[y];
     const reqSame = canonical(ea.request) === canonical(eb.request);
-    const resSame = canonical(ea.response) === canonical(eb.response);
+    const resSame = ea.status === eb.status && canonical(semanticResponse(ea.response)) === canonical(semanticResponse(eb.response));
     const status = !reqSame ? "arg-drift" : !resSame ? "output-drift" : reordered.has(x) ? "order-drift" : "same";
     entries.push({
       status,
@@ -120,7 +154,10 @@ function diffTraces(a, b, opts = {}) {
       aIndex: x,
       bIndex: y,
       downstream: false,
-      ...status === "arg-drift" || status === "output-drift" ? { differingPaths: differingPaths(reqSame ? ea.response : ea.request, reqSame ? eb.response : eb.request) } : {}
+      ...status === "arg-drift" || status === "output-drift" ? { differingPaths: ea.status !== eb.status && reqSame ? ["status"] : differingPaths(
+        reqSame ? semanticResponse(ea.response) : ea.request,
+        reqSame ? semanticResponse(eb.response) : eb.request
+      ) } : {}
     });
   }
   a.events.forEach((e, i) => {
@@ -222,7 +259,9 @@ function parseTrace(text) {
   }
   const events = lines.slice(1).map((l, i) => {
     const e = JSON.parse(l);
-    if (e.type !== "event" || typeof e.matchKey !== "string") throw new Error(`invalid event at line ${i + 2}`);
+    if (e.type !== "event" || typeof e.matchKey !== "string" || typeof e.seq !== "number" || typeof e.kind !== "string" || e.status !== "ok" && e.status !== "error" && e.status !== "aborted") {
+      throw new Error(`invalid event at line ${i + 2}`);
+    }
     return e;
   });
   return { header, events };
@@ -238,6 +277,43 @@ function readTrace(path) {
   return parseTrace(readFileSync(path, "utf8"));
 }
 
+// src/matrix.ts
+function matrixReport(baseline, candidates) {
+  return candidates.map(({ label: label2, trace }) => {
+    const diff = diffTraces(baseline, trace);
+    const fork = diff.firstFork === null ? void 0 : diff.entries[diff.firstFork];
+    return {
+      label: label2,
+      verdict: diff.verdict,
+      firstFork: diff.firstFork,
+      firstForkLabel: fork ? `${fork.label} (${fork.status})` : null,
+      summary: diff.summary,
+      tokens: trace.events.reduce(
+        (s, e) => s + (e.usage?.inputTokens ?? 0) + (e.usage?.outputTokens ?? 0),
+        0
+      ),
+      tokenDeltaPct: diff.tokenDeltaPct
+    };
+  });
+}
+function matrixMarkdown(rows, baselineLabel = "baseline") {
+  const icon = (v) => v === "identical" ? "\u2705" : v === "fatal-drift" ? "\u{1F6D1}" : "\u26A0\uFE0F";
+  const lines = [
+    `## Trajectory matrix vs \`${baselineLabel}\``,
+    "",
+    "| variant | verdict | first fork | drift steps | tokens | \u0394 tokens |",
+    "|---|---|---|---|---|---|"
+  ];
+  for (const r of rows) {
+    const driftSteps = r.summary["arg-drift"] + r.summary["output-drift"] + r.summary.added + r.summary.removed + r.summary["order-drift"];
+    lines.push(
+      `| ${r.label} | ${icon(r.verdict)} ${r.verdict} | ${r.firstFork === null ? "\u2014" : `#${r.firstFork} ${r.firstForkLabel ?? ""}`} | ${driftSteps} | ${r.tokens} | ${r.tokenDeltaPct === null ? "\u2014" : `${r.tokenDeltaPct >= 0 ? "+" : ""}${r.tokenDeltaPct.toFixed(1)}%`} |`
+    );
+  }
+  lines.push("", "_Warn-only by default: matrix reds are sampling signals, not a gate._", "");
+  return lines.join("\n");
+}
+
 // src/cli.ts
 var HELP = `forkpoint \u2014 Agent Flight Recorder
 
@@ -247,6 +323,8 @@ Usage:
   forkpoint verify <trace.jsonl>          Scan for un-redacted secrets (pre-commit)
   forkpoint accept <candidate.jsonl> <baseline.jsonl>   Promote candidate to baseline
   forkpoint migrate <trace.jsonl> [out.jsonl]   Upgrade a v1 cassette to schema v2 (default: in place)
+  forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--fail-on never|warn|fatal]
+                                                Multi-variant verdict table (warn-only unless --fail-on)
 
 Exit codes: 0 = identical / ok, 1 = drift at/above --fail-on (default: fatal), 2 = usage or IO error.
 `;
@@ -256,7 +334,15 @@ function fail(msg) {
 }
 function main(argv) {
   const [cmd, ...rest] = argv;
-  const positional = rest.filter((a) => !a.startsWith("--"));
+  const positional = [];
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === "--html" || a === "--fail-on") {
+      i++;
+      continue;
+    }
+    if (!a.startsWith("--")) positional.push(a);
+  }
   const flag = (name) => {
     const i = rest.indexOf(name);
     return i === -1 ? void 0 : rest[i + 1];
@@ -312,6 +398,23 @@ function main(argv) {
       }
       writeFileSync2(out ?? path, serializeTrace(migrateTrace(trace)));
       console.log(`migrated ${path} schema v1 -> v2${out ? ` (${out})` : ""}; seq semantics annotated as completion order`);
+    } else if (cmd === "matrix") {
+      const [basePath, ...specs] = positional;
+      if (!basePath || specs.length === 0) {
+        fail("usage: forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>...");
+      }
+      const baseline = readTrace(basePath);
+      const candidates = specs.map((spec) => {
+        const eq = spec.indexOf("=");
+        if (eq <= 0) fail(`matrix candidate must be label=path, got "${spec}"`);
+        return { label: spec.slice(0, eq), trace: readTrace(spec.slice(eq + 1)) };
+      });
+      const rows = matrixReport(baseline, candidates);
+      if (rest.includes("--json")) console.log(JSON.stringify(rows, null, 2));
+      else process.stdout.write(matrixMarkdown(rows, basePath));
+      const failOn = flag("--fail-on") ?? "never";
+      const bad = failOn === "warn" ? rows.some((r) => r.verdict !== "identical") : failOn === "fatal" ? rows.some((r) => r.verdict === "fatal-drift") : false;
+      process.exit(bad ? 1 : 0);
     } else {
       fail(`unknown command "${cmd}"
 

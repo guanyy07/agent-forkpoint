@@ -3,6 +3,7 @@ import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { diffHtml, diffMarkdown, diffTraces } from "./diff.js";
 import { scanSecrets } from "./normalize.js";
 import { migrateTrace, readTrace, serializeTrace } from "./store.js";
+import { matrixMarkdown, matrixReport } from "./matrix.js";
 
 const HELP = `forkpoint — Agent Flight Recorder
 
@@ -12,6 +13,8 @@ Usage:
   forkpoint verify <trace.jsonl>          Scan for un-redacted secrets (pre-commit)
   forkpoint accept <candidate.jsonl> <baseline.jsonl>   Promote candidate to baseline
   forkpoint migrate <trace.jsonl> [out.jsonl]   Upgrade a v1 cassette to schema v2 (default: in place)
+  forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--fail-on never|warn|fatal]
+                                                Multi-variant verdict table (warn-only unless --fail-on)
 
 Exit codes: 0 = identical / ok, 1 = drift at/above --fail-on (default: fatal), 2 = usage or IO error.
 `;
@@ -23,7 +26,12 @@ function fail(msg: string): never {
 
 function main(argv: string[]): void {
   const [cmd, ...rest] = argv;
-  const positional = rest.filter((a) => !a.startsWith("--"));
+  const positional: string[] = [];
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i]!;
+    if (a === "--html" || a === "--fail-on") { i++; continue; }
+    if (!a.startsWith("--")) positional.push(a);
+  }
   const flag = (name: string) => {
     const i = rest.indexOf(name);
     return i === -1 ? undefined : rest[i + 1];
@@ -80,6 +88,25 @@ function main(argv: string[]): void {
       if (trace.header.schemaVersion === 2) { console.log(`${path} is already schema v2`); return; }
       writeFileSync(out ?? path, serializeTrace(migrateTrace(trace)));
       console.log(`migrated ${path} schema v1 -> v2${out ? ` (${out})` : ""}; seq semantics annotated as completion order`);
+    } else if (cmd === "matrix") {
+      const [basePath, ...specs] = positional;
+      if (!basePath || specs.length === 0) {
+        fail("usage: forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>...");
+      }
+      const baseline = readTrace(basePath);
+      const candidates = specs.map((spec) => {
+        const eq = spec.indexOf("=");
+        if (eq <= 0) fail(`matrix candidate must be label=path, got "${spec}"`);
+        return { label: spec.slice(0, eq), trace: readTrace(spec.slice(eq + 1)) };
+      });
+      const rows = matrixReport(baseline, candidates);
+      if (rest.includes("--json")) console.log(JSON.stringify(rows, null, 2));
+      else process.stdout.write(matrixMarkdown(rows, basePath));
+      const failOn = flag("--fail-on") ?? "never";
+      const bad = failOn === "warn" ? rows.some((r) => r.verdict !== "identical")
+        : failOn === "fatal" ? rows.some((r) => r.verdict === "fatal-drift")
+        : false;
+      process.exit(bad ? 1 : 0);
     } else {
       fail(`unknown command "${cmd}"\n\n${HELP}`);
     }

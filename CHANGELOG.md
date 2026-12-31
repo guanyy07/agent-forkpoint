@@ -1,6 +1,32 @@
 # Changelog
 
-## 0.3.0 — unreleased (Roadmap Phase 2.1: concurrency determinism)
+## 0.3.0 — unreleased (Roadmap Phase 2: concurrency + streaming)
+
+- Streaming fidelity (Phase 2.2): `wrapFetch` pull-through streaming —
+  caller receives chunks as they arrive (TTFT preserved), recording on
+  consumption, caller cancel stops upstream; `await recorder.flush()`
+  (+ `pendingCount`) settles in-flight recordings. Chunk boundaries
+  recorded and replayed exactly; timing deltas opt-in
+  (`streamTiming` / `replayStreamTiming`). Cross-chunk-boundary secrets
+  redacted on joined text; inline SSE error events record status error.
+- Abort semantics: mid-stream abort records `status: "aborted"` with
+  partial chunks and replays as partial chunks + stream error;
+  pre-header abort likewise. Non-SSE responses to streaming requests
+  (HTTP error JSON, 5xx HTML) replay with original status/content-type.
+- Legacy cassettes without chunks synthesize provider-shaped streams
+  (Anthropic event sequence vs OpenAI deltas) that real SDK parsers
+  accept; Anthropic SDK streaming smoke test added.
+- `aggregateSSE` keeps Anthropic `partial_json` out of `content`
+  (`toolInputJson`), captures finish/stop reason and usage.
+- Diff compares streamed responses semantically: chunk boundaries,
+  timing and raw bytes are not drift; ok-vs-aborted is. Pure token-usage
+  changes are cost drift (reported as Δ tokens), not trajectory drift.
+- Phase 4.2 matrix: `forkpoint matrix <baseline> <label=candidate>...`
+  verdict table (Markdown/JSON), warn-only by default.
+- Phase 4.1 bisect ships as a `git bisect run` recipe (docs/RECIPES.md),
+  not a subsystem.
+- Phase 3 lite: `captureGitFingerprint()` records HEAD + dirty-tree hash
+  in the trace header; snapshot/restore remains evidence-gated.
 
 - Cassette schema v2: `seq`/`startSeq` is start order, `endSeq` is
   completion order, header carries `seqSemantics`. v1 cassettes still

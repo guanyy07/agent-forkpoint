@@ -17,7 +17,11 @@ export function parseTrace(text: string): Trace {
   }
   const events = lines.slice(1).map((l, i) => {
     const e = JSON.parse(l) as TraceEvent;
-    if (e.type !== "event" || typeof e.matchKey !== "string") throw new Error(`invalid event at line ${i + 2}`);
+    if (e.type !== "event" || typeof e.matchKey !== "string" ||
+        typeof e.seq !== "number" || typeof e.kind !== "string" ||
+        (e.status !== "ok" && e.status !== "error" && e.status !== "aborted")) {
+      throw new Error(`invalid event at line ${i + 2}`);
+    }
     return e;
   });
   return { header, events };

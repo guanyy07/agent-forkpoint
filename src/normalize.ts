@@ -82,10 +82,25 @@ export function differingPaths(a: unknown, b: unknown, path = "", depth = 0): st
   return out.slice(0, 12);
 }
 
-/** Aggregate an OpenAI/Anthropic-style SSE stream into its semantic text. */
-export function aggregateSSE(text: string): { content: string; chunks: number } {
+export interface SseAggregate {
+  content: string;
+  chunks: number;
+  /** Anthropic input_json_delta fragments, kept out of `content`. */
+  toolInputJson?: string;
+  finishReason?: string;
+  usage?: Record<string, number>;
+  /** Inline SSE error event (HTTP 200, then `event: error`). */
+  error?: string;
+}
+
+/** Aggregate an OpenAI/Anthropic-style SSE stream into its semantic parts. */
+export function aggregateSSE(text: string): SseAggregate {
   let content = "";
+  let toolInputJson = "";
   let chunks = 0;
+  let finishReason: string | undefined;
+  let usage: Record<string, number> | undefined;
+  let error: string | undefined;
   for (const line of text.split(/\r?\n/)) {
     if (!line.startsWith("data:")) continue;
     const data = line.slice(5).trim();
@@ -96,12 +111,29 @@ export function aggregateSSE(text: string): { content: string; chunks: number } 
       const choices = j["choices"] as Array<Record<string, unknown>> | undefined;
       const delta = choices?.[0]?.["delta"] as Record<string, unknown> | undefined;
       if (typeof delta?.["content"] === "string") content += delta["content"];
+      const fr = choices?.[0]?.["finish_reason"];
+      if (typeof fr === "string") finishReason = fr;
       const d = j["delta"] as Record<string, unknown> | undefined;
       if (typeof d?.["text"] === "string") content += d["text"];
-      if (typeof d?.["partial_json"] === "string") content += d["partial_json"];
+      if (typeof d?.["partial_json"] === "string") toolInputJson += d["partial_json"];
+      if (typeof d?.["stop_reason"] === "string") finishReason = d["stop_reason"];
+      if (j["type"] === "error" || j["error"] !== undefined) {
+        const e = j["error"] as Record<string, unknown> | string | undefined;
+        error = typeof e === "string" ? e
+          : typeof e?.["message"] === "string" ? e["message"] : "inline stream error";
+      }
+      const u = (j["usage"] ?? (j["message"] as Record<string, unknown> | undefined)?.["usage"]) as
+        Record<string, number> | undefined;
+      if (u && typeof u === "object") usage = { ...(usage ?? {}), ...u };
     } catch { /* non-JSON data line: counted, not aggregated */ }
   }
-  return { content, chunks };
+  return {
+    content, chunks,
+    ...(toolInputJson ? { toolInputJson } : {}),
+    ...(finishReason ? { finishReason } : {}),
+    ...(usage ? { usage } : {}),
+    ...(error ? { error } : {}),
+  };
 }
 
 const SECRET_SCAN = /Bearer\s+[A-Za-z0-9._\-+/=]{16,}|sk-[A-Za-z0-9_\-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}/g;

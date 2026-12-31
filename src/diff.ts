@@ -26,6 +26,31 @@ export interface TraceDiff {
 
 const WRITE_HINT = /(write|delete|remove|create|update|insert|send|exec|run|push|deploy|transfer|pay)/i;
 
+function semanticResponse(response: unknown): unknown {
+  if (response === null || typeof response !== "object") return response;
+  const r = response as Record<string, unknown>;
+  const payload = r["payload"] as Record<string, unknown> | undefined;
+  if (payload && typeof payload === "object" && "sse" in payload) {
+    const sse = payload["sse"] as Record<string, unknown>;
+    return {
+      status: r["status"],
+      sse: {
+        content: sse["content"],
+        ...(sse["toolInputJson"] !== undefined ? { toolInputJson: sse["toolInputJson"] } : {}),
+        ...(sse["finishReason"] !== undefined ? { finishReason: sse["finishReason"] } : {}),
+      },
+    };
+  }
+  if (payload && typeof payload === "object" && ("chunks" in payload || "rawText" in payload)) {
+    const { chunks: _c, chunkDelaysMs: _d, usage: _u, ...rest } = payload;
+    return { status: r["status"], payload: rest };
+  }
+  // Token usage is reported separately (tokenDeltaPct / matrix); a pure
+  // usage change is cost drift, not trajectory drift.
+  if ("usage" in r) return { ...r, usage: undefined };
+  return response;
+}
+
 function label(e: TraceEvent): string {
   return e.kind === "mcp" ? `mcp:${e.tool ?? "?"}` : `${e.kind}:${e.model ?? "?"}`;
 }
@@ -35,7 +60,17 @@ function identityKey(e: TraceEvent): string | null {
 }
 
 /** LCS alignment over (kind, tool/model) — DeepSeek draft, hardened in review. */
-function lcsPairs(a: TraceEvent[], b: TraceEvent[]): Array<[number, number]> {
+function lcsPairs(a0: TraceEvent[], b0: TraceEvent[]): Array<[number, number]> {
+  // Trim common prefix/suffix first: identical or near-identical long
+  // traces (the CI common case) must not pay O(n*m) LCS memory.
+  let lo = 0;
+  while (lo < a0.length && lo < b0.length && alignKey(a0[lo]!) === alignKey(b0[lo]!)) lo++;
+  let hiA = a0.length, hiB = b0.length;
+  while (hiA > lo && hiB > lo && alignKey(a0[hiA - 1]!) === alignKey(b0[hiB - 1]!)) { hiA--; hiB--; }
+  const head: Array<[number, number]> = Array.from({ length: lo }, (_, i) => [i, i]);
+  const tail: Array<[number, number]> = [];
+  for (let i = hiA, j = hiB; i < a0.length; i++, j++) tail.push([i, j]);
+  const a = a0.slice(lo, hiA), b = b0.slice(lo, hiB);
   const n = a.length, m = b.length;
   const dp: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
   for (let i = n - 1; i >= 0; i--) {
@@ -45,13 +80,14 @@ function lcsPairs(a: TraceEvent[], b: TraceEvent[]): Array<[number, number]> {
         : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
     }
   }
-  const pairs: Array<[number, number]> = [];
+  const pairs: Array<[number, number]> = [...head];
   let i = 0, j = 0;
   while (i < n && j < m) {
-    if (alignKey(a[i]!) === alignKey(b[j]!)) { pairs.push([i, j]); i++; j++; }
+    if (alignKey(a[i]!) === alignKey(b[j]!)) { pairs.push([lo + i, lo + j]); i++; j++; }
     else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) i++;
     else j++;
   }
+  pairs.push(...tail);
   return pairs;
 }
 
@@ -120,7 +156,11 @@ export function diffTraces(a: Trace, b: Trace, opts: { writeTools?: string[] } =
   for (const [x, y] of pairs) {
     const ea = a.events[x]!, eb = b.events[y]!;
     const reqSame = canonical(ea.request) === canonical(eb.request);
-    const resSame = canonical(ea.response) === canonical(eb.response);
+    // Semantic response compare: stream chunk boundaries/timing/raw bytes
+    // and replay headers are transport noise, not trajectory drift.
+    // Event status (ok vs aborted vs error) IS drift.
+    const resSame = ea.status === eb.status &&
+      canonical(semanticResponse(ea.response)) === canonical(semanticResponse(eb.response));
     const status: DiffStatus = !reqSame ? "arg-drift"
       : !resSame ? "output-drift"
       : reordered.has(x) ? "order-drift" : "same";
@@ -129,7 +169,10 @@ export function diffTraces(a: Trace, b: Trace, opts: { writeTools?: string[] } =
       severity: status === "same" ? "info" : status === "order-drift" ? "warn" : isWrite(ea) ? "fatal" : "warn",
       label: label(ea), aIndex: x, bIndex: y, downstream: false,
       ...(status === "arg-drift" || status === "output-drift"
-        ? { differingPaths: differingPaths(reqSame ? ea.response : ea.request, reqSame ? eb.response : eb.request) }
+        ? { differingPaths: ea.status !== eb.status && reqSame
+            ? ["status"]
+            : differingPaths(reqSame ? semanticResponse(ea.response) : ea.request,
+                reqSame ? semanticResponse(eb.response) : eb.request) }
         : {}),
     });
   }

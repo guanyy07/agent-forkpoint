@@ -19,6 +19,7 @@ export interface TraceHeader {
   toolSchemasHash?: string;
   systemPromptHash?: string;
   gitSha?: string;
+  dirtyTreeHash?: string;
 }
 
 export interface TraceEvent {
@@ -93,4 +94,17 @@ export interface RecorderOptions {
   toolSchemasHash?: string;
   systemPromptHash?: string;
   gitSha?: string;
+  dirtyTreeHash?: string;
+  /**
+   * Record per-chunk timing deltas (ms) for streamed LLM responses.
+   * Off by default: chunk boundaries are always recorded, timing is
+   * noise for diffs and only useful for latency forensics.
+   */
+  streamTiming?: boolean;
+  /**
+   * Replay recorded chunk timing deltas (capped per chunk). Off by
+   * default so CI replay stays fast; turn on to reproduce TTFT-sensitive
+   * client behavior.
+   */
+  replayStreamTiming?: boolean;
 }
