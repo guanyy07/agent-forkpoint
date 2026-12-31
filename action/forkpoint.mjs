@@ -397,7 +397,7 @@ function semanticResponse(response) {
     const { chunks: _c, chunkDelaysMs: _d, usage: _u, ...rest } = payload;
     return { status: r["status"], payload: rest };
   }
-  if ("status" in r && "payload" in r) {
+  if (typeof r["status"] === "number" && "payload" in r) {
     const p = r["payload"];
     const cleanPayload = p !== null && typeof p === "object" && "usage" in p ? { ...p, usage: void 0 } : p;
     return { status: r["status"], payload: cleanPayload };
