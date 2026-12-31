@@ -1,10 +1,15 @@
 #!/usr/bin/env node
-import { copyFileSync, readFileSync, writeFileSync, realpathSync, existsSync, renameSync } from "node:fs";
-import { resolve } from "node:path";
+import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { randomBytes } from "node:crypto";
 import { diffHtml, diffMarkdown, diffReport, diffTraces, firstDivergence, formatFirstDivergence } from "./diff.js";
 import { inspectTrace, verifyTraceText } from "./inspect.js";
 import { migrateTrace, readTrace, serializeTrace } from "./store.js";
 import { matrixHtml, matrixMarkdown, matrixReport } from "./matrix.js";
+
+/** Kept in sync with package.json by test/cli-interface.test.ts (the
+ * bundled Action has no package.json beside it to read at runtime). */
+const VERSION = "0.4.0";
 
 const HELP = `forkpoint — Pin the tools. Catch the exact turn your agent changed its mind.
 
@@ -25,6 +30,9 @@ Usage:
   forkpoint migrate <trace.jsonl> [out.jsonl]   Upgrade a v1 cassette to schema v2 (default: in place)
   forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--html <out.html>] [--fail-on never|warn|fatal]
                                                 Multi-variant verdict table (warn-only unless --fail-on)
+
+  forkpoint --version                    Print version
+  forkpoint <command> --help             Show this help
 
 Exit codes: 0 = identical / ok, 1 = drift at/above --fail-on (default: fatal), 2 = usage or IO error.
 `;
@@ -55,8 +63,60 @@ function termSafe(s: string): string {
   return s.replace(/[\u0000-\u001f\u007f-\u009f]/g, "?");
 }
 
+/**
+ * Crash-safe write: temp file in the destination directory + fsync +
+ * atomic rename, so an interrupted accept/migrate/--html can never
+ * leave a half-written baseline or report behind. A symlinked
+ * destination stays a symlink (we write through to its target, like
+ * copyFileSync did) and existing permission bits are preserved.
+ */
+function atomicWriteFile(path: string, data: string | Buffer): void {
+  let target = path;
+  try {
+    if (lstatSync(path).isSymbolicLink()) target = realpathSync(path);
+  } catch { /* destination does not exist yet */ }
+  const dir = dirname(resolve(target));
+  const tmp = join(dir, `.${basename(target)}.forkpoint-tmp-${process.pid}-${randomBytes(4).toString("hex")}`);
+  let fd: number | undefined;
+  try {
+    fd = openSync(tmp, "wx", 0o666);
+    const buf = typeof data === "string" ? Buffer.from(data, "utf8") : data;
+    for (let off = 0; off < buf.length;) off += writeSync(fd, buf, off, buf.length - off);
+    fsyncSync(fd);
+    closeSync(fd); fd = undefined;
+    try { chmodSync(tmp, statSync(target).mode & 0o777); } catch { /* new file: keep default mode */ }
+    renameSync(tmp, target);
+  } catch (err) {
+    if (fd !== undefined) { try { closeSync(fd); } catch { /* already closed */ } }
+    try { unlinkSync(tmp); } catch { /* tmp never created */ }
+    throw err;
+  }
+}
+
+/** Closest candidate within edit distance 2, for typo suggestions. */
+function suggest(input: string, candidates: string[]): string | undefined {
+  const dist = (a: string, b: string): number => {
+    const dp = Array.from({ length: a.length + 1 }, (_, i) => i);
+    for (let j = 1; j <= b.length; j++) {
+      let prev = dp[0]!; dp[0] = j;
+      for (let i = 1; i <= a.length; i++) {
+        const cur = dp[i]!;
+        dp[i] = Math.min(dp[i]! + 1, dp[i - 1]! + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+        prev = cur;
+      }
+    }
+    return dp[a.length]!;
+  };
+  let best: string | undefined, bestD = 3;
+  for (const c of candidates) { const d = dist(input, c); if (d < bestD) { bestD = d; best = c; } }
+  return best;
+}
+
 function main(argv: string[]): void {
   const [cmd, ...rest] = argv;
+  if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") { console.log(HELP); return; }
+  if (cmd === "--version" || cmd === "-v" || cmd === "version") { console.log(`agent-forkpoint ${VERSION}`); return; }
+  if (cmd in ALLOWED_FLAGS && (rest[0] === "--help" || rest[0] === "-h")) { console.log(HELP); return; }
   // Strict flag parsing: a typo'd --fial-on must fail loudly (exit 2),
   // never silently downgrade a CI gate to warn-only.
   const spec = cmd ? ALLOWED_FLAGS[cmd] : undefined;
@@ -74,8 +134,9 @@ function main(argv: string[]): void {
         const v = rest[i + 1];
         if (v === undefined || v.startsWith("--")) fail(`flag ${a} needs a value`);
         flags.set(a, v); i++;
-      } else if (a.startsWith("--")) {
-        fail(`unknown flag ${a} for command "${cmd}" (typo? refusing to guess)`);
+      } else if (a.startsWith("-") && a !== "-") {
+        const near = suggest(a, [...spec.bool, ...spec.value]);
+        fail(`unknown flag ${a} for command "${cmd}"${near ? ` (did you mean ${near}?)` : ""} (typo? refusing to guess; use -- before paths starting with -)`);
       } else positional.push(a);
     }
   }
@@ -104,7 +165,6 @@ function main(argv: string[]): void {
     return tools;
   };
 
-  if (!cmd || cmd === "--help" || cmd === "-h") { console.log(HELP); return; }
 
   try {
     if (cmd === "diff" || cmd === "fork") {
@@ -121,7 +181,7 @@ function main(argv: string[]): void {
       if (htmlOut && (sameFile(htmlOut, aPath) || sameFile(htmlOut, bPath))) {
         fail("--html output must not overwrite an input trace");
       }
-      if (htmlOut) writeFileSync(htmlOut, diffHtml(diff, a, b, { baselineLabel: aPath, candidateLabel: bPath }));
+      if (htmlOut) atomicWriteFile(htmlOut, diffHtml(diff, a, b, { baselineLabel: aPath, candidateLabel: bPath }));
       if (flags.has("--json") && firstOnly)
         console.log(JSON.stringify({
           verdict: diff.verdict, summary: diff.summary,
@@ -180,7 +240,7 @@ function main(argv: string[]): void {
           process.exit(1);
         }
       }
-      copyFileSync(candidate, baseline);
+      atomicWriteFile(baseline, readFileSync(candidate));
       console.log(`baseline updated: ${baseline} ← ${candidate} (review the diff before committing)`);
     } else if (cmd === "migrate") {
       if (positional.length < 1 || positional.length > 2) fail("usage: forkpoint migrate <trace.jsonl> [out.jsonl]");
@@ -188,9 +248,7 @@ function main(argv: string[]): void {
       const trace = readTrace(path);
       if (trace.header.schemaVersion === 2 && !out) { console.log(`${path} is already schema v2`); return; }
       const target = out ?? path;
-      const tmp = `${target}.forkpoint-tmp`;
-      writeFileSync(tmp, serializeTrace(migrateTrace(trace)));
-      renameSync(tmp, target);
+      atomicWriteFile(target, serializeTrace(migrateTrace(trace)));
       console.log(trace.header.schemaVersion === 2
         ? `${path} is already schema v2; wrote ${target}`
         : `migrated ${path} schema v1 -> v2${out ? ` (${out})` : ""}; seq semantics annotated as completion order`);
@@ -216,7 +274,7 @@ function main(argv: string[]): void {
         if (sameFile(matrixHtmlOut, basePath) || candidates.some((c) => sameFile(matrixHtmlOut, c.path))) {
           fail("--html output must not overwrite an input trace");
         }
-        writeFileSync(matrixHtmlOut, matrixHtml(rows, basePath));
+        atomicWriteFile(matrixHtmlOut, matrixHtml(rows, basePath));
         console.error(`HTML report written to ${matrixHtmlOut}`);
       }
       if (flags.has("--json")) console.log(JSON.stringify(rows, null, 2));
@@ -226,7 +284,8 @@ function main(argv: string[]): void {
         : false;
       process.exit(bad ? 1 : 0);
     } else {
-      fail(`unknown command "${cmd}"\n\n${HELP}`);
+      const near = suggest(cmd!, Object.keys(ALLOWED_FLAGS));
+      fail(`unknown command "${cmd}"${near ? ` (did you mean "${near}"?)` : ""}\n\n${HELP}`);
     }
   } catch (err) {
     fail(err instanceof Error ? err.message : String(err));

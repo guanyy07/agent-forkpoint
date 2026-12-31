@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 
 // src/cli.ts
-import { copyFileSync, readFileSync as readFileSync2, writeFileSync as writeFileSync2, realpathSync, existsSync, renameSync } from "node:fs";
-import { resolve } from "node:path";
+import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync as readFileSync2, realpathSync, renameSync, statSync as statSync2, unlinkSync, writeSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { randomBytes } from "node:crypto";
 
 // src/normalize.ts
 import { createHash } from "node:crypto";
@@ -976,6 +977,7 @@ apply();
 }
 
 // src/cli.ts
+var VERSION = "0.4.0";
 var HELP = `forkpoint \u2014 Pin the tools. Catch the exact turn your agent changed its mind.
 
 Usage:
@@ -995,6 +997,9 @@ Usage:
   forkpoint migrate <trace.jsonl> [out.jsonl]   Upgrade a v1 cassette to schema v2 (default: in place)
   forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--html <out.html>] [--fail-on never|warn|fatal]
                                                 Multi-variant verdict table (warn-only unless --fail-on)
+
+  forkpoint --version                    Print version
+  forkpoint <command> --help             Show this help
 
 Exit codes: 0 = identical / ok, 1 = drift at/above --fail-on (default: fatal), 2 = usage or IO error.
 `;
@@ -1019,8 +1024,79 @@ function sameFile(a, b) {
 function termSafe(s) {
   return s.replace(/[\u0000-\u001f\u007f-\u009f]/g, "?");
 }
+function atomicWriteFile(path, data) {
+  let target = path;
+  try {
+    if (lstatSync(path).isSymbolicLink()) target = realpathSync(path);
+  } catch {
+  }
+  const dir = dirname(resolve(target));
+  const tmp = join(dir, `.${basename(target)}.forkpoint-tmp-${process.pid}-${randomBytes(4).toString("hex")}`);
+  let fd;
+  try {
+    fd = openSync(tmp, "wx", 438);
+    const buf = typeof data === "string" ? Buffer.from(data, "utf8") : data;
+    for (let off = 0; off < buf.length; ) off += writeSync(fd, buf, off, buf.length - off);
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = void 0;
+    try {
+      chmodSync(tmp, statSync2(target).mode & 511);
+    } catch {
+    }
+    renameSync(tmp, target);
+  } catch (err) {
+    if (fd !== void 0) {
+      try {
+        closeSync(fd);
+      } catch {
+      }
+    }
+    try {
+      unlinkSync(tmp);
+    } catch {
+    }
+    throw err;
+  }
+}
+function suggest(input, candidates) {
+  const dist = (a, b) => {
+    const dp = Array.from({ length: a.length + 1 }, (_, i) => i);
+    for (let j = 1; j <= b.length; j++) {
+      let prev = dp[0];
+      dp[0] = j;
+      for (let i = 1; i <= a.length; i++) {
+        const cur = dp[i];
+        dp[i] = Math.min(dp[i] + 1, dp[i - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+        prev = cur;
+      }
+    }
+    return dp[a.length];
+  };
+  let best, bestD = 3;
+  for (const c of candidates) {
+    const d = dist(input, c);
+    if (d < bestD) {
+      bestD = d;
+      best = c;
+    }
+  }
+  return best;
+}
 function main(argv) {
   const [cmd, ...rest] = argv;
+  if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") {
+    console.log(HELP);
+    return;
+  }
+  if (cmd === "--version" || cmd === "-v" || cmd === "version") {
+    console.log(`agent-forkpoint ${VERSION}`);
+    return;
+  }
+  if (cmd in ALLOWED_FLAGS && (rest[0] === "--help" || rest[0] === "-h")) {
+    console.log(HELP);
+    return;
+  }
   const spec = cmd ? ALLOWED_FLAGS[cmd] : void 0;
   const positional = [];
   const flags = /* @__PURE__ */ new Map();
@@ -1040,8 +1116,9 @@ function main(argv) {
         if (v === void 0 || v.startsWith("--")) fail(`flag ${a} needs a value`);
         flags.set(a, v);
         i++;
-      } else if (a.startsWith("--")) {
-        fail(`unknown flag ${a} for command "${cmd}" (typo? refusing to guess)`);
+      } else if (a.startsWith("-") && a !== "-") {
+        const near = suggest(a, [...spec.bool, ...spec.value]);
+        fail(`unknown flag ${a} for command "${cmd}"${near ? ` (did you mean ${near}?)` : ""} (typo? refusing to guess; use -- before paths starting with -)`);
       } else positional.push(a);
     }
   }
@@ -1066,10 +1143,6 @@ function main(argv) {
     if (tools.length === 0) fail("--write-tools needs at least one tool name");
     return tools;
   };
-  if (!cmd || cmd === "--help" || cmd === "-h") {
-    console.log(HELP);
-    return;
-  }
   try {
     if (cmd === "diff" || cmd === "fork") {
       arity(2, `forkpoint ${cmd} <baseline.jsonl> <candidate.jsonl>`);
@@ -1085,7 +1158,7 @@ function main(argv) {
       if (htmlOut && (sameFile(htmlOut, aPath) || sameFile(htmlOut, bPath))) {
         fail("--html output must not overwrite an input trace");
       }
-      if (htmlOut) writeFileSync2(htmlOut, diffHtml(diff, a, b, { baselineLabel: aPath, candidateLabel: bPath }));
+      if (htmlOut) atomicWriteFile(htmlOut, diffHtml(diff, a, b, { baselineLabel: aPath, candidateLabel: bPath }));
       if (flags.has("--json") && firstOnly)
         console.log(JSON.stringify({
           verdict: diff.verdict,
@@ -1141,7 +1214,7 @@ function main(argv) {
           process.exit(1);
         }
       }
-      copyFileSync(candidate, baseline);
+      atomicWriteFile(baseline, readFileSync2(candidate));
       console.log(`baseline updated: ${baseline} \u2190 ${candidate} (review the diff before committing)`);
     } else if (cmd === "migrate") {
       if (positional.length < 1 || positional.length > 2) fail("usage: forkpoint migrate <trace.jsonl> [out.jsonl]");
@@ -1152,9 +1225,7 @@ function main(argv) {
         return;
       }
       const target = out ?? path;
-      const tmp = `${target}.forkpoint-tmp`;
-      writeFileSync2(tmp, serializeTrace(migrateTrace(trace)));
-      renameSync(tmp, target);
+      atomicWriteFile(target, serializeTrace(migrateTrace(trace)));
       console.log(trace.header.schemaVersion === 2 ? `${path} is already schema v2; wrote ${target}` : `migrated ${path} schema v1 -> v2${out ? ` (${out})` : ""}; seq semantics annotated as completion order`);
     } else if (cmd === "matrix") {
       const [basePath, ...specs] = positional;
@@ -1178,7 +1249,7 @@ function main(argv) {
         if (sameFile(matrixHtmlOut, basePath) || candidates.some((c) => sameFile(matrixHtmlOut, c.path))) {
           fail("--html output must not overwrite an input trace");
         }
-        writeFileSync2(matrixHtmlOut, matrixHtml(rows, basePath));
+        atomicWriteFile(matrixHtmlOut, matrixHtml(rows, basePath));
         console.error(`HTML report written to ${matrixHtmlOut}`);
       }
       if (flags.has("--json")) console.log(JSON.stringify(rows, null, 2));
@@ -1186,7 +1257,8 @@ function main(argv) {
       const bad = failOn === "warn" ? rows.some((r) => r.verdict !== "identical") : failOn === "fatal" ? rows.some((r) => r.verdict === "fatal-drift") : false;
       process.exit(bad ? 1 : 0);
     } else {
-      fail(`unknown command "${cmd}"
+      const near = suggest(cmd, Object.keys(ALLOWED_FLAGS));
+      fail(`unknown command "${cmd}"${near ? ` (did you mean "${near}"?)` : ""}
 
 ${HELP}`);
     }

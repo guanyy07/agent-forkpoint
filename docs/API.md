@@ -77,7 +77,11 @@ listed here is internal and may change in any release.
 
 ## Stable: CLI & Action
 
-- Commands `diff / inspect / verify / accept / migrate / matrix`.
+- Commands `fork / diff / inspect / verify / accept / migrate /
+  matrix`, plus `--version`/`-v` and `<command> --help` (exit 0).
+  Writes (`accept`, `migrate`, `--html`) are atomic (temp + fsync +
+  rename; symlinks and permission bits preserved) so an interrupted
+  run never leaves a half-written baseline.
   `diff --json|--write-tools a,b` (`--json`+`--md` is a usage error),
   `inspect --json`, `matrix --html out.html` (refuses to overwrite any
   input trace; duplicate labels rejected), `accept [--allow-secrets]`

@@ -2,6 +2,16 @@
 
 ## 0.4.0 — unreleased (Roadmap Phase 6 hardening)
 
+- CLI interface/stability pass: `forkpoint --version`/`-v` and
+  `<command> --help` exit 0; typo'd flags/commands get a
+  "did you mean …?" suggestion (still exit 2 — a typo never weakens
+  the gate) and single-dash flags are rejected instead of being read
+  as paths. `accept`, `migrate` and `--html` outputs now write
+  atomically (temp file + fsync + rename in the destination
+  directory): an interrupted run cannot leave a half-written
+  baseline, symlinked destinations stay symlinks, and existing
+  permission bits are preserved.
+
 - First-fork as a first-class citizen: `forkpoint fork <a> <b>` (alias
   `diff --first-divergence` / `--first-fork`) prints one screen — fork
   step, attribution (request-drift / tool-call-drift / output-drift /
