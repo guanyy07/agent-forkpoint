@@ -1,7 +1,7 @@
 export { FlightRecorder, ReplayMissError, wrapFetch, wrapMcpClient } from "./recorder.js";
 export type { McpClientLike } from "./recorder.js";
-export { diffTraces, diffMarkdown, diffHtml, diffReport } from "./diff.js";
-export type { TraceDiff, DiffEntry, DiffStatus, Severity, DiffOptions, DiffHtmlOptions, DiffReport } from "./diff.js";
+export { diffTraces, diffMarkdown, diffHtml, diffReport, firstDivergence, formatFirstDivergence } from "./diff.js";
+export type { TraceDiff, DiffEntry, DiffStatus, Severity, DiffOptions, DiffHtmlOptions, DiffReport, FirstDivergence, ForkAttribution } from "./diff.js";
 export { inspectTrace, verifyTrace, verifyTraceText } from "./inspect.js";
 export type { TraceInspection, VerifyResult } from "./inspect.js";
 export { readTrace, writeTrace, parseTrace, serializeTrace, migrateTrace, TraceWriter } from "./store.js";

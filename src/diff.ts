@@ -311,6 +311,111 @@ export function diffTraces(a: Trace, b: Trace, opts: DiffOptions = {}): TraceDif
   };
 }
 
+
+export type ForkAttribution =
+  | "request-drift"    // LLM request changed (prompt/model/params): input moved first
+  | "tool-call-drift"  // same prefix, agent chose a different tool call / arguments
+  | "output-drift"     // same request, different response/status
+  | "added-step" | "removed-step" | "order-drift";
+
+export interface FirstDivergence {
+  /** Index into diff entries (the step number shown in reports). */
+  step: number;
+  status: DiffStatus;
+  severity: Severity;
+  label: string;
+  attribution: ForkAttribution;
+  differingPaths: string[];
+  /** Steps before the fork that are identical — the shared prefix. */
+  sharedPrefix: number;
+  /** Drifted steps after the fork (likely cascade, folded away here). */
+  downstreamDrift: number;
+  verdict: TraceDiff["verdict"];
+  baselineIndex: number | null;
+  candidateIndex: number | null;
+  /** Redacted, truncated request (or response for output-drift) per side. */
+  baseline: string | null;
+  candidate: string | null;
+}
+
+function snippet(value: unknown, cap = 240): string {
+  let text: string;
+  try { text = JSON.stringify(redactValue(value)) ?? "null"; }
+  catch { text = "(unserializable)"; }
+  // Cassette-controlled text must not inject terminal escapes into logs.
+  text = text.replace(/[\u0000-\u001f\u007f-\u009f]/g, "?");
+  return text.length > cap ? `${text.slice(0, cap)}…` : text;
+}
+
+/**
+ * The first fork as a first-class value: where the trajectory diverged,
+ * what kind of change it was (input moved vs the agent changed its mind
+ * vs output moved), the shared prefix before it, and how much downstream
+ * cascade followed. Null when the trajectories are identical.
+ */
+export function firstDivergence(diff: TraceDiff, a: Trace, b: Trace): FirstDivergence | null {
+  if (diff.firstFork === null) return null;
+  const step = diff.firstFork;
+  const entry = diff.entries[step]!;
+  const ea = entry.aIndex !== undefined ? a.events[entry.aIndex] : undefined;
+  const eb = entry.bIndex !== undefined ? b.events[entry.bIndex] : undefined;
+  const kind = (eb ?? ea)?.kind;
+  const attribution: ForkAttribution =
+    entry.status === "added" ? "added-step"
+    : entry.status === "removed" ? "removed-step"
+    : entry.status === "order-drift" ? "order-drift"
+    : entry.status === "output-drift" ? "output-drift"
+    : kind === "mcp" ? "tool-call-drift" : "request-drift";
+  const pick = (e: TraceEvent | undefined): string | null =>
+    e === undefined ? null
+    : snippet(entry.status === "output-drift" ? e.response : e.request);
+  return {
+    step, status: entry.status, severity: entry.severity, label: entry.label,
+    attribution, differingPaths: entry.differingPaths ?? [],
+    sharedPrefix: diff.entries.slice(0, step).filter((e) => e.status === "same").length,
+    downstreamDrift: diff.entries.slice(step + 1).filter((e) => e.status !== "same").length,
+    verdict: diff.verdict,
+    baselineIndex: entry.aIndex ?? null, candidateIndex: entry.bIndex ?? null,
+    baseline: pick(ea), candidate: pick(eb),
+  };
+}
+
+const ATTRIBUTION_TEXT: Record<ForkAttribution, string> = {
+  "request-drift": "the LLM request changed first (prompt / model / params) — input moved",
+  "tool-call-drift": "same prefix, same tool returns — the agent changed its mind",
+  "output-drift": "same request, different response — output moved",
+  "added-step": "the candidate took an extra step here",
+  "removed-step": "the candidate skipped this step",
+  "order-drift": "steps reordered here (order can carry write-then-read semantics)",
+};
+
+/** One-screen first-fork report: the `forkpoint fork` / `diff --first-divergence` output. */
+export function formatFirstDivergence(
+  diff: TraceDiff, a: Trace, b: Trace, aName = "baseline", bName = "candidate",
+): string {
+  const safe = (x: string) => x.replace(/[\u0000-\u001f\u007f-\u009f]/g, "?");
+  const fork = firstDivergence(diff, a, b);
+  if (!fork)
+    return `✅ No fork: ${safe(aName)} → ${safe(bName)} are identical (${diff.summary.same} steps).\n`;
+  const lines = [
+    `🔀 First fork at step ${fork.step}: ${safe(fork.label)} — ${fork.status} [${fork.severity.toUpperCase()}]`,
+    `   shared prefix: ${fork.sharedPrefix} identical step(s) before the fork`,
+    `   attribution: ${fork.attribution} — ${ATTRIBUTION_TEXT[fork.attribution]}`,
+  ];
+  if (fork.differingPaths.length)
+    lines.push(`   differs at: ${fork.differingPaths.map(safe).join(", ")}`);
+  if (fork.baseline !== null) lines.push(`   baseline : ${fork.baseline}`);
+  if (fork.candidate !== null) lines.push(`   candidate: ${fork.candidate}`);
+  lines.push(
+    `   downstream: ${fork.downstreamDrift} drifted step(s) after the fork (likely cascade)`,
+    `   verdict: ${fork.verdict} · same ${diff.summary.same} · arg-drift ${diff.summary["arg-drift"]} · ` +
+      `output-drift ${diff.summary["output-drift"]} · added ${diff.summary.added} · removed ${diff.summary.removed}` +
+      (diff.summary["order-drift"] ? ` · order-drift ${diff.summary["order-drift"]}` : ""),
+    `   full diff: forkpoint diff ${safe(aName)} ${safe(bName)} --md`,
+  );
+  return lines.join("\n") + "\n";
+}
+
 /** Neutralize cassette-controlled text for Markdown (PR comments). */
 export function mdSafe(s: string): string {
   return s.replace(/[\r\n]+/g, " ").replace(/`/g, "'").replace(/\|/g, "\\|")

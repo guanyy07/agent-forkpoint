@@ -1,16 +1,23 @@
 #!/usr/bin/env node
 import { copyFileSync, readFileSync, writeFileSync, realpathSync, existsSync, renameSync } from "node:fs";
 import { resolve } from "node:path";
-import { diffHtml, diffMarkdown, diffReport, diffTraces } from "./diff.js";
+import { diffHtml, diffMarkdown, diffReport, diffTraces, firstDivergence, formatFirstDivergence } from "./diff.js";
 import { inspectTrace, verifyTraceText } from "./inspect.js";
 import { migrateTrace, readTrace, serializeTrace } from "./store.js";
 import { matrixHtml, matrixMarkdown, matrixReport } from "./matrix.js";
 
-const HELP = `forkpoint — Agent Flight Recorder
+const HELP = `forkpoint — Pin the tools. Catch the exact turn your agent changed its mind.
 
 Usage:
-  forkpoint diff <baseline.jsonl> <candidate.jsonl> [--md] [--json] [--html <out.html>]
+  forkpoint fork <baseline.jsonl> <candidate.jsonl> [--json]
                  [--fail-on fatal|warn|never] [--write-tools tool1,tool2]
+                                                First divergence only, one screen:
+                                                where it forked, what kind of
+                                                change, shared prefix, cascade
+  forkpoint diff <baseline.jsonl> <candidate.jsonl> [--md] [--json] [--html <out.html>]
+                 [--first-divergence] [--fail-on fatal|warn|never]
+                 [--write-tools tool1,tool2]   Full trajectory diff
+                                                (--first-divergence = fork)
   forkpoint inspect <trace.jsonl> [--json]
   forkpoint verify <trace.jsonl>          Scan for un-redacted secrets (pre-commit)
   forkpoint accept <candidate.jsonl> <baseline.jsonl> [--allow-secrets]
@@ -28,7 +35,8 @@ function fail(msg: string): never {
 }
 
 const ALLOWED_FLAGS: Record<string, { bool: string[]; value: string[] }> = {
-  diff: { bool: ["--md", "--json"], value: ["--html", "--fail-on", "--write-tools"] },
+  diff: { bool: ["--md", "--json", "--first-divergence", "--first-fork"], value: ["--html", "--fail-on", "--write-tools"] },
+  fork: { bool: ["--json"], value: ["--fail-on", "--write-tools"] },
   inspect: { bool: ["--json"], value: [] },
   verify: { bool: [], value: [] },
   accept: { bool: ["--allow-secrets"], value: [] },
@@ -99,9 +107,11 @@ function main(argv: string[]): void {
   if (!cmd || cmd === "--help" || cmd === "-h") { console.log(HELP); return; }
 
   try {
-    if (cmd === "diff") {
-      arity(2, "forkpoint diff <baseline.jsonl> <candidate.jsonl>");
+    if (cmd === "diff" || cmd === "fork") {
+      arity(2, `forkpoint ${cmd} <baseline.jsonl> <candidate.jsonl>`);
       if (flags.has("--json") && flags.has("--md")) fail("--json and --md are mutually exclusive");
+      const firstOnly = cmd === "fork" || flags.has("--first-divergence") || flags.has("--first-fork");
+      if (firstOnly && flags.has("--md")) fail("--first-divergence and --md are mutually exclusive (drop --md, or use plain diff)");
       const [aPath, bPath] = positional as [string, string];
       const failOn = failOnChecked("fatal");
       const a = readTrace(aPath), b = readTrace(bPath);
@@ -112,7 +122,13 @@ function main(argv: string[]): void {
         fail("--html output must not overwrite an input trace");
       }
       if (htmlOut) writeFileSync(htmlOut, diffHtml(diff, a, b, { baselineLabel: aPath, candidateLabel: bPath }));
-      if (flags.has("--json")) console.log(JSON.stringify(diffReport(diff, a, b), null, 2));
+      if (flags.has("--json") && firstOnly)
+        console.log(JSON.stringify({
+          verdict: diff.verdict, summary: diff.summary,
+          firstDivergence: firstDivergence(diff, a, b),
+        }, null, 2));
+      else if (flags.has("--json")) console.log(JSON.stringify(diffReport(diff, a, b), null, 2));
+      else if (firstOnly) process.stdout.write(formatFirstDivergence(diff, a, b, aPath, bPath));
       else if (flags.has("--md") || !htmlOut) process.stdout.write(diffMarkdown(diff, aPath, bPath));
       if (htmlOut) console.error(`HTML report written to ${htmlOut}`);
       const bad = failOn === "never" ? false

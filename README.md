@@ -1,7 +1,29 @@
 # agent-forkpoint — Agent Flight Recorder
 
-> Record every LLM + MCP call, replay with frozen tools, and gate CI on
-> trajectory drift at the **first fork point**.
+> **Pin the tools. Catch the exact turn your agent changed its mind.**
+
+Record every LLM + MCP call, replay with frozen tools, and gate CI on
+trajectory drift at the **first fork point** — not a wall of downstream
+cascade. One command answers the only question that matters after a
+prompt or model change:
+
+```console
+$ forkpoint fork traces/baseline.jsonl traces/candidate.jsonl
+🔀 First fork at step 2: mcp:write_file — arg-drift [FATAL]
+   shared prefix: 2 identical step(s) before the fork
+   attribution: tool-call-drift — same prefix, same tool returns — the agent changed its mind
+   differs at: path
+   baseline : {"path":"a.txt","content":"x"}
+   candidate: {"path":"b.txt","content":"x"}
+   downstream: 0 drifted step(s) after the fork (likely cascade)
+   verdict: fatal-drift · same 2 · arg-drift 1 · output-drift 0 · added 0 · removed 0
+[exit 1]
+```
+
+(That is the real output on the committed fixtures in
+[`examples/fixtures/`](./examples/fixtures) — no API keys, no network.
+`forkpoint diff … --first-divergence` is the same thing;
+`fork --json` is the machine-readable form.)
 
 A lightweight record/replay and regression-diff tool for LLM / MCP calls:
 `wrapFetch` and `wrapMcpClient` freeze external interactions into a
@@ -59,6 +81,7 @@ writeTrace("traces/candidate.jsonl", ci.trace());
 ```
 
 ```bash
+npx forkpoint fork traces/baseline.jsonl traces/candidate.jsonl   # first divergence, one screen
 npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --md --fail-on fatal
 npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --html report.html
 npx forkpoint inspect traces/baseline.jsonl
@@ -77,17 +100,26 @@ declares write tools whose names match no built-in write hint;
 ## Real demo output
 
 No network, no API keys — `npm run demo` records a fake agent, replays
-it strict, then drifts the prompt (actual output, abridged only by the
-build banner):
+it strict, drifts the prompt (fail-closed), then shows the first fork
+when the same agent writes to a different file (actual output, abridged
+only by the build banner and the verdict lines):
 
 ```text
-recorded 2 events, toolSchemasHash=6156eb209be3…
+recorded 3 events, toolSchemasHash=6156eb209be3…
 ## Trajectory diff: baseline → candidate
 
-✅ **Identical trajectory** (2 steps). No fork point.
+✅ **Identical trajectory** (3 steps). No fork point.
 
 drift caught, fail-closed:
   replay miss: no recorded mcp tool "search" call matches this request. Fail-closed: the live call was NOT executed. Closest recorded candidates: #1 differs at [q]
+
+first fork (candidate recorded with the same fake tools):
+🔀 First fork at step 2: mcp:write_file — arg-drift [FATAL]
+   shared prefix: 2 identical step(s) before the fork
+   attribution: tool-call-drift — same prefix, same tool returns — the agent changed its mind
+   differs at: path
+   baseline : {"path":"notes/tokyo.md","content":"sunny"}
+   candidate: {"path":"notes/osaka.md","content":"sunny"}
 ```
 
 `npm run demo:report` diffs the committed fixtures
@@ -126,23 +158,35 @@ for stability): `diffTraces` / `diffMarkdown` / `diffHtml` /
 tools and experimental `interceptors: [{ onEvent }]` observers
 (redacted copies; cannot veto, transform, or break the agent).
 
-## How it compares (positioning, not a shootout)
+## How it compares (honest version)
 
-Different tools answer different questions; this table is about fit,
-not rank. No star counts or benchmark claims about other projects —
-check their docs for current capabilities.
+Verified against each project's README on 2026-12-31. Several projects
+share these names; the links pin down exactly which ones are compared.
+No star counts, no benchmark claims — check their docs for current
+capabilities, and note where they are simply stronger.
 
-| | agent-forkpoint | promptfoo | Langfuse | HTTP cassette (VCR/Polly-style) |
+| | **agent-forkpoint** (this) | [AgentReplay](https://github.com/ritankarsaha/AgentReplay) | [llm-cassette](https://github.com/rawqubit/llm-cassette) | [evalvcr](https://github.com/evalvcr/evalvcr) |
 |---|---|---|---|---|
-| Core question | where did the trajectory first fork, was it a write? | is the output good (assertions/evals)? | what happened in production (traces)? | replay recorded HTTP in tests |
-| Unit | LLM + MCP call trajectory (JSONL cassette) | test cases + assertions | traces/spans | request/response pairs |
-| Replay | frozen-tools / strict-replay, fail-closed on miss | not a replay lock (eval runs) | observability-first | request-key matching |
-| CI gate | first-fork diff, write drift = fatal, exit codes | assertion pass/fail | via integrations | test assertions you write |
-| Deployment | zero runtime deps, local files, offline | local/CI tooling | platform (self-host or cloud) | library in your test stack |
-| Not for | output-quality scoring, prod observability | trajectory replay gating | offline deterministic replay | MCP semantics, streaming chunk fidelity |
+| Shape | TypeScript library + CLI, zero runtime deps, local JSONL cassettes | Python SDK + CLI + hosted dashboard (API key); ingest/web source-available | One-file Python stdlib **proxy**; point `OPENAI_BASE_URL` at it | TypeScript **and** Python suite; npm/PyPI/Docker/Action |
+| Integration | Wrap: `wrapFetch` / `wrapMcpClient` (instrumentation required) | `agentreplay.init()` patches Anthropic/OpenAI clients; LangGraph adapter | **No SDK wrapping** — works with any client that honours a base URL | SDK wrappers (OpenAI/Anthropic/Vercel AI/Claude Agent) + MCP stdio/HTTP |
+| Replay | Frozen-tools (live LLM, frozen MCP) + strict-replay, fail-closed on miss | Deterministic replay of recorded runs; gate = live LLM, mocked tools, N trials | Byte-identical HTTP replay; miss = 501 + first differing message | Deterministic replay + **chaos fault injection** (429/503, truncated streams, MCP errors) |
+| First divergence | **First-class**: `forkpoint fork` — step, attribution (request / tool-call / output drift), shared prefix, cascade count | Diff when replay diverges; MAST failure classification + culprit span in dashboard | Names the first message that diverged on a cassette miss | Field-level drift diffs, `firstDiffPath` in JUnit properties |
+| Write safety | Write-tool drift/miss = FATAL, never falls through to a live write | Mocked tools in the gate | Miss never falls back to the real API | Scrub-before-disk secrets/PII; SARIF security guards |
+| Extras | Self-contained HTML report, parallel fan-out identity, streaming chunk fidelity | **Dashboard, diagnosis, one-click pytest generation** | SSE frame-faithful replay; smallest possible footprint | **24 scorers incl. LLM judge, SARIF, playground, evalite migration** |
+| Gaps (ours) | **Not on npm yet**, Node/TS only, no dashboard, no scorers/judge, no fault injection, no proxy mode | Early alpha; streaming recorded as placeholder; Python only | LLM HTTP only (no MCP semantics); cannot intercept hardcoded URLs | Broader surface = more to adopt; eval-suite framing, not a single-question gate |
 
-Use forkpoint alongside an eval framework and/or an observability
-platform if you need those; it deliberately does neither job.
+**Choose AgentReplay instead if** you want production-failure capture
+with a dashboard, failure classification and generated regression tests,
+and you are on Python. **Choose llm-cassette instead if** you want the
+smallest possible thing: a proxy, byte-identical LLM replay, zero
+instrumentation. **Choose evalvcr instead if** you want an evaluation
+suite — scorers, fault injection, TS+Python parity, SARIF — around the
+cassettes. **Choose forkpoint if** your question is the narrow one:
+*with the tools pinned to history, at which exact turn did the agent's
+trajectory fork, and was it a write?* — as a CI gate with exit codes,
+in a TypeScript codebase. (Eval frameworks like promptfoo and
+observability platforms like Langfuse answer different questions again;
+forkpoint deliberately does neither job and composes with both.)
 
 ## Performance
 

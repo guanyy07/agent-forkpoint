@@ -45,6 +45,12 @@ listed here is internal and may change in any release.
   `verdict`, `summary`, `tokenDeltaPct`). `DiffStatus` / `Severity`
   string unions may gain members in minor releases; existing members
   never change meaning. `verdict` values are frozen.
+- `firstDivergence(diff, a, b)` → `FirstDivergence | null` (step,
+  status, severity, attribution, differingPaths, sharedPrefix,
+  downstreamDrift, verdict, redacted snippets) and
+  `formatFirstDivergence(diff, a, b, aName?, bName?)` — the
+  `forkpoint fork` / `diff --first-divergence` report. Additive in
+  0.4.0; attribution values may gain members, never change meaning.
 - `diffMarkdown`, `diffHtml(diff, a, b, opts?)` — output *content* may
   improve in minor releases; both always escape cassette-controlled
   text, `diffHtml` is always a single self-contained file (no external

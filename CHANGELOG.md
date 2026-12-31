@@ -2,6 +2,17 @@
 
 ## 0.4.0 — unreleased (Roadmap Phase 6 hardening)
 
+- First-fork as a first-class citizen: `forkpoint fork <a> <b>` (alias
+  `diff --first-divergence` / `--first-fork`) prints one screen — fork
+  step, attribution (request-drift / tool-call-drift / output-drift /
+  added / removed / order), shared prefix, differing paths, redacted
+  baseline-vs-candidate snippets, downstream cascade count, verdict —
+  with `--json` for CI and the usual `--fail-on` exit codes.
+  Programmatic `firstDivergence()` / `formatFirstDivergence()` exported.
+  Demo now ends with a same-tools first-fork scene; README slogan and an
+  honest comparison table vs AgentReplay / llm-cassette / evalvcr
+  (verified 2026-12-31, including where they are stronger).
+
 - Stability contract (multi-AI discussion order ①②④): `CallOptions`
   gains `signal`/`timeoutMs` — pre-aborted calls never execute or
   consume baseline, mid-call abort/timeout records `aborted` exactly

@@ -614,6 +614,71 @@ function diffTraces(a, b, opts = {}) {
     tokenDeltaPct: ta > 0 ? Math.round((tb - ta) / ta * 1e3) / 10 : null
   };
 }
+function snippet(value, cap = 240) {
+  let text;
+  try {
+    text = JSON.stringify(redactValue(value)) ?? "null";
+  } catch {
+    text = "(unserializable)";
+  }
+  text = text.replace(/[\u0000-\u001f\u007f-\u009f]/g, "?");
+  return text.length > cap ? `${text.slice(0, cap)}\u2026` : text;
+}
+function firstDivergence(diff, a, b) {
+  if (diff.firstFork === null) return null;
+  const step = diff.firstFork;
+  const entry = diff.entries[step];
+  const ea = entry.aIndex !== void 0 ? a.events[entry.aIndex] : void 0;
+  const eb = entry.bIndex !== void 0 ? b.events[entry.bIndex] : void 0;
+  const kind = (eb ?? ea)?.kind;
+  const attribution = entry.status === "added" ? "added-step" : entry.status === "removed" ? "removed-step" : entry.status === "order-drift" ? "order-drift" : entry.status === "output-drift" ? "output-drift" : kind === "mcp" ? "tool-call-drift" : "request-drift";
+  const pick = (e) => e === void 0 ? null : snippet(entry.status === "output-drift" ? e.response : e.request);
+  return {
+    step,
+    status: entry.status,
+    severity: entry.severity,
+    label: entry.label,
+    attribution,
+    differingPaths: entry.differingPaths ?? [],
+    sharedPrefix: diff.entries.slice(0, step).filter((e) => e.status === "same").length,
+    downstreamDrift: diff.entries.slice(step + 1).filter((e) => e.status !== "same").length,
+    verdict: diff.verdict,
+    baselineIndex: entry.aIndex ?? null,
+    candidateIndex: entry.bIndex ?? null,
+    baseline: pick(ea),
+    candidate: pick(eb)
+  };
+}
+var ATTRIBUTION_TEXT = {
+  "request-drift": "the LLM request changed first (prompt / model / params) \u2014 input moved",
+  "tool-call-drift": "same prefix, same tool returns \u2014 the agent changed its mind",
+  "output-drift": "same request, different response \u2014 output moved",
+  "added-step": "the candidate took an extra step here",
+  "removed-step": "the candidate skipped this step",
+  "order-drift": "steps reordered here (order can carry write-then-read semantics)"
+};
+function formatFirstDivergence(diff, a, b, aName = "baseline", bName = "candidate") {
+  const safe = (x) => x.replace(/[\u0000-\u001f\u007f-\u009f]/g, "?");
+  const fork = firstDivergence(diff, a, b);
+  if (!fork)
+    return `\u2705 No fork: ${safe(aName)} \u2192 ${safe(bName)} are identical (${diff.summary.same} steps).
+`;
+  const lines = [
+    `\u{1F500} First fork at step ${fork.step}: ${safe(fork.label)} \u2014 ${fork.status} [${fork.severity.toUpperCase()}]`,
+    `   shared prefix: ${fork.sharedPrefix} identical step(s) before the fork`,
+    `   attribution: ${fork.attribution} \u2014 ${ATTRIBUTION_TEXT[fork.attribution]}`
+  ];
+  if (fork.differingPaths.length)
+    lines.push(`   differs at: ${fork.differingPaths.map(safe).join(", ")}`);
+  if (fork.baseline !== null) lines.push(`   baseline : ${fork.baseline}`);
+  if (fork.candidate !== null) lines.push(`   candidate: ${fork.candidate}`);
+  lines.push(
+    `   downstream: ${fork.downstreamDrift} drifted step(s) after the fork (likely cascade)`,
+    `   verdict: ${fork.verdict} \xB7 same ${diff.summary.same} \xB7 arg-drift ${diff.summary["arg-drift"]} \xB7 output-drift ${diff.summary["output-drift"]} \xB7 added ${diff.summary.added} \xB7 removed ${diff.summary.removed}` + (diff.summary["order-drift"] ? ` \xB7 order-drift ${diff.summary["order-drift"]}` : ""),
+    `   full diff: forkpoint diff ${safe(aName)} ${safe(bName)} --md`
+  );
+  return lines.join("\n") + "\n";
+}
 function mdSafe(s) {
   return s.replace(/[\r\n]+/g, " ").replace(/`/g, "'").replace(/\|/g, "\\|").replace(/\[/g, "\\[").replace(/\]/g, "\\]").slice(0, 300);
 }
@@ -911,11 +976,18 @@ apply();
 }
 
 // src/cli.ts
-var HELP = `forkpoint \u2014 Agent Flight Recorder
+var HELP = `forkpoint \u2014 Pin the tools. Catch the exact turn your agent changed its mind.
 
 Usage:
-  forkpoint diff <baseline.jsonl> <candidate.jsonl> [--md] [--json] [--html <out.html>]
+  forkpoint fork <baseline.jsonl> <candidate.jsonl> [--json]
                  [--fail-on fatal|warn|never] [--write-tools tool1,tool2]
+                                                First divergence only, one screen:
+                                                where it forked, what kind of
+                                                change, shared prefix, cascade
+  forkpoint diff <baseline.jsonl> <candidate.jsonl> [--md] [--json] [--html <out.html>]
+                 [--first-divergence] [--fail-on fatal|warn|never]
+                 [--write-tools tool1,tool2]   Full trajectory diff
+                                                (--first-divergence = fork)
   forkpoint inspect <trace.jsonl> [--json]
   forkpoint verify <trace.jsonl>          Scan for un-redacted secrets (pre-commit)
   forkpoint accept <candidate.jsonl> <baseline.jsonl> [--allow-secrets]
@@ -931,7 +1003,8 @@ function fail(msg) {
   process.exit(2);
 }
 var ALLOWED_FLAGS = {
-  diff: { bool: ["--md", "--json"], value: ["--html", "--fail-on", "--write-tools"] },
+  diff: { bool: ["--md", "--json", "--first-divergence", "--first-fork"], value: ["--html", "--fail-on", "--write-tools"] },
+  fork: { bool: ["--json"], value: ["--fail-on", "--write-tools"] },
   inspect: { bool: ["--json"], value: [] },
   verify: { bool: [], value: [] },
   accept: { bool: ["--allow-secrets"], value: [] },
@@ -998,9 +1071,11 @@ function main(argv) {
     return;
   }
   try {
-    if (cmd === "diff") {
-      arity(2, "forkpoint diff <baseline.jsonl> <candidate.jsonl>");
+    if (cmd === "diff" || cmd === "fork") {
+      arity(2, `forkpoint ${cmd} <baseline.jsonl> <candidate.jsonl>`);
       if (flags.has("--json") && flags.has("--md")) fail("--json and --md are mutually exclusive");
+      const firstOnly = cmd === "fork" || flags.has("--first-divergence") || flags.has("--first-fork");
+      if (firstOnly && flags.has("--md")) fail("--first-divergence and --md are mutually exclusive (drop --md, or use plain diff)");
       const [aPath, bPath] = positional;
       const failOn = failOnChecked("fatal");
       const a = readTrace(aPath), b = readTrace(bPath);
@@ -1011,7 +1086,14 @@ function main(argv) {
         fail("--html output must not overwrite an input trace");
       }
       if (htmlOut) writeFileSync2(htmlOut, diffHtml(diff, a, b, { baselineLabel: aPath, candidateLabel: bPath }));
-      if (flags.has("--json")) console.log(JSON.stringify(diffReport(diff, a, b), null, 2));
+      if (flags.has("--json") && firstOnly)
+        console.log(JSON.stringify({
+          verdict: diff.verdict,
+          summary: diff.summary,
+          firstDivergence: firstDivergence(diff, a, b)
+        }, null, 2));
+      else if (flags.has("--json")) console.log(JSON.stringify(diffReport(diff, a, b), null, 2));
+      else if (firstOnly) process.stdout.write(formatFirstDivergence(diff, a, b, aPath, bPath));
       else if (flags.has("--md") || !htmlOut) process.stdout.write(diffMarkdown(diff, aPath, bPath));
       if (htmlOut) console.error(`HTML report written to ${htmlOut}`);
       const bad = failOn === "never" ? false : failOn === "warn" ? diff.verdict !== "identical" : diff.verdict === "fatal-drift";
