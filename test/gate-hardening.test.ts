@@ -75,6 +75,131 @@ test("aggregateSSE: Anthropic tool_use blocks keyed by content-block index", () 
   assert.equal(agg.finishReason, "tool_use");
 });
 
+// --- aggregateSSE: Gemini + OpenAI Responses shapes must not aggregate
+// to empty (diff would compare two empty aggregates and call a changed
+// text / write_file path "identical") ---
+
+const geminiChunk = (parts: unknown[], extra: Record<string, unknown> = {}) => ({
+  candidates: [{ content: { role: "model", parts }, index: 0, ...extra }],
+});
+
+test("aggregateSSE: Gemini text, functionCall parts, finishReason, usageMetadata", () => {
+  const agg = aggregateSSE(sse([
+    geminiChunk([{ text: "thinking out loud", thought: true }, { text: "hel" }]),
+    { ...geminiChunk([{ text: "lo" }]),
+      usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 3, totalTokenCount: 13 } },
+    { ...geminiChunk([
+        { functionCall: { name: "write_file", args: { path: "a.txt", content: "x" } } },
+        { functionCall: { name: "read_file", args: { path: "b.txt" } } },
+      ], { finishReason: "STOP" }),
+      usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 9, totalTokenCount: 19 } },
+  ]));
+  assert.equal(agg.content, "hello", "thought parts are reasoning, not content");
+  assert.deepEqual(agg.toolCalls, [
+    { name: "write_file", arguments: "{\"path\":\"a.txt\",\"content\":\"x\"}" },
+    { name: "read_file", arguments: "{\"path\":\"b.txt\"}" },
+  ]);
+  assert.equal(agg.finishReason, "STOP");
+  assert.deepEqual(agg.usage, { input_tokens: 10, output_tokens: 9 },
+    "usageMetadata maps to the keys token accounting reads");
+});
+
+test("aggregateSSE: Gemini blocked prompt is an error, not an empty answer", () => {
+  const agg = aggregateSSE(sse([
+    { promptFeedback: { blockReason: "SAFETY" } },
+  ]));
+  assert.equal(agg.content, "");
+  assert.equal(agg.error, "prompt blocked: SAFETY");
+});
+
+test("aggregateSSE: OpenAI Responses text/refusal deltas, function_call items, terminal usage", () => {
+  const agg = aggregateSSE(sse([
+    { type: "response.created", response: { id: "resp_1", status: "in_progress", usage: null } },
+    { type: "response.reasoning_summary_text.delta", delta: "secret reasoning" },
+    { type: "response.output_text.delta", item_id: "msg_1", output_index: 0, delta: "hel" },
+    { type: "response.output_text.delta", item_id: "msg_1", output_index: 0, delta: "lo" },
+    { type: "response.output_item.added", output_index: 1,
+      item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "write_file", arguments: "" } },
+    { type: "response.function_call_arguments.delta", item_id: "fc_1", output_index: 1, delta: "{\"path\":" },
+    { type: "response.function_call_arguments.delta", item_id: "fc_1", output_index: 1, delta: "\"a.txt\"}" },
+    { type: "response.output_item.done", output_index: 1,
+      item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "write_file", arguments: "{\"path\":\"a.txt\"}" } },
+    { type: "response.completed",
+      response: { id: "resp_1", status: "completed", usage: { input_tokens: 10, output_tokens: 7 } } },
+  ]));
+  assert.equal(agg.content, "hello", "reasoning summary is not content");
+  assert.deepEqual(agg.toolCalls, [{ name: "write_file", arguments: "{\"path\":\"a.txt\"}" }],
+    "output_item.done must not double the streamed arguments");
+  assert.equal(agg.finishReason, "completed");
+  assert.deepEqual(agg.usage, { input_tokens: 10, output_tokens: 7 });
+  assert.ok(!JSON.stringify(agg).includes("call_1"), "provider ids are dropped");
+
+  const refusal = aggregateSSE(sse([
+    { type: "response.refusal.delta", output_index: 0, delta: "I can't help with that." },
+    { type: "response.completed", response: { status: "completed" } },
+  ]));
+  assert.equal(refusal.content, "I can't help with that.", "a refusal replacing an answer is drift");
+
+  const custom = aggregateSSE(sse([
+    { type: "response.output_item.added", output_index: 0,
+      item: { type: "custom_tool_call", id: "ctc_1", call_id: "call_2", name: "apply_patch", input: "" } },
+    { type: "response.custom_tool_call_input.delta", item_id: "ctc_1", output_index: 0, delta: "*** Begin Patch" },
+    { type: "response.incomplete",
+      response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } },
+  ]));
+  assert.deepEqual(custom.toolCalls, [{ name: "apply_patch", arguments: "*** Begin Patch" }]);
+  assert.equal(custom.finishReason, "max_output_tokens");
+
+  const failed = aggregateSSE(sse([
+    { type: "response.failed",
+      response: { status: "failed", error: { code: "server_error", message: "boom" } } },
+  ]));
+  assert.equal(failed.error, "boom");
+  assert.equal(failed.finishReason, "failed");
+
+  const errEvent = aggregateSSE(sse([
+    { type: "error", code: "rate_limit", message: "slow down", param: null },
+  ]));
+  assert.equal(errEvent.error, "slow down");
+});
+
+test("aggregateSSE: Chat Completions refusal delta is content", () => {
+  const agg = aggregateSSE(sse([
+    { choices: [{ delta: { refusal: "I can't" }, finish_reason: null }] },
+    { choices: [{ delta: { refusal: " help." }, finish_reason: "stop" }] },
+  ]));
+  assert.equal(agg.content, "I can't help.");
+});
+
+test("diff: Gemini stream text/tool-call drift is output-drift, not identical", async () => {
+  const record = async (text: string, path: string) => {
+    const rec = new FlightRecorder({ mode: "record" });
+    const payload = sse([
+      geminiChunk([{ text }]),
+      { ...geminiChunk([{ functionCall: { name: "write_file", args: { path } } }],
+          { finishReason: "STOP" }),
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 9 } },
+    ]);
+    const res = await wrapFetch(rec, (async () => new Response(payload, {
+      status: 200, headers: { "content-type": "text/event-stream" },
+    })) as never)(
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-x:streamGenerateContent?alt=sse",
+      { method: "POST", body: JSON.stringify({ contents: [{ parts: [{ text: "go" }] }] }) });
+    await res.text();
+    await rec.flush();
+    return rec.trace();
+  };
+  const a = await record("hello", "a.txt");
+  const b = await record("goodbye", "b.txt");
+  assert.deepEqual(a.events[0]!.usage, { inputTokens: 10, outputTokens: 9 },
+    "recorded event carries Gemini token usage");
+  const d = diffTraces(a, b);
+  assert.equal(d.verdict, "drift");
+  assert.equal(d.entries[0]!.status, "output-drift");
+  assert.equal(diffTraces(a, await record("hello", "a.txt")).verdict, "identical",
+    "same Gemini stream stays identical (no false drift)");
+});
+
 function streamedTrace(toolCalls: unknown, extra: Record<string, unknown> = {}): Trace {
   return trace([ev({
     response: {

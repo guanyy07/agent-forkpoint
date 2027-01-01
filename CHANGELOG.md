@@ -5,6 +5,29 @@
 Post-0.4.0 work (Roadmap Phase 6 hardening and the inspect/verify/report
 APIs below) ships in 0.5.0; the published 0.4.0 predates it.
 
+- Stream aggregation now covers every endpoint family `wrapFetch`
+  records: `aggregateSSE` previously understood only OpenAI Chat
+  Completions and Anthropic Messages, so Gemini
+  `streamGenerateContent` and OpenAI Responses streams aggregated to
+  empty content with no tool calls — diff compared two empty
+  aggregates and reported a changed text or `write_file` path as
+  **identical**, and token usage was dropped. Gemini
+  `candidates[0].content.parts` (text, complete `functionCall` parts;
+  `thought` parts excluded), `finishReason`, `usageMetadata`
+  (mapped to `input_tokens`/`output_tokens`) and
+  `promptFeedback.blockReason` (recorded as an error outcome, not an
+  empty answer) are now captured; Responses `output_text`/`refusal`
+  deltas, `function_call`/`custom_tool_call` items with
+  argument/input fragments (grouped by `output_index`, provider ids
+  dropped, `output_item.done` never doubles streamed arguments),
+  terminal `completed`/`incomplete`/`failed` status + usage, and
+  top-level error-event messages likewise. Chat Completions
+  `delta.refusal` also counts as content now. Reasoning/thinking
+  deltas stay excluded. Gemini/Responses cassettes recorded before
+  this fix carry an empty aggregate: diffing one against a fresh
+  recording flags output-drift (fail-closed) rather than proving
+  identity — re-record those baselines. 172 tests.
+
 - SARIF 2.1.0 reporters: `forkpoint diff <a> <b> --sarif <out.sarif>`
   (library: `diffSarif(diffReport(...), { failOn, baselineLabel,
   candidateLabel, toolVersion, category })`) and `forkpoint matrix

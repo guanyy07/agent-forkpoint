@@ -235,12 +235,15 @@ listed here is internal and may change in any release.
   may be added in minor releases; removing one is a major bump.
 - `canonical`/`redactValue`/`stripNoise` reject circular structures
   and nesting deeper than 256 levels with a thrown `Error`.
-- `aggregateSSE` also returns `toolCalls` (OpenAI `delta.tool_calls` /
-  legacy `function_call`, Anthropic `tool_use` blocks; name +
-  concatenated arguments, provider ids dropped). Diff compares them
-  semantically (arguments as parsed JSON when possible); a legacy
-  aggregate without the field is compared without it, never
-  false-flagged. `SseToolCall` is exported.
+- `aggregateSSE` also returns `toolCalls` (OpenAI Chat `delta.tool_calls` /
+  legacy `function_call`, OpenAI Responses `function_call` /
+  `custom_tool_call` items, Anthropic `tool_use` blocks, Gemini
+  `functionCall` parts; name + concatenated arguments, provider ids
+  dropped) and aggregates content/refusal, finish reason and token
+  usage for all four recorded endpoint families (reasoning/thought
+  deltas excluded). Diff compares them semantically (arguments as
+  parsed JSON when possible); a legacy aggregate without the field is
+  compared without it, never false-flagged. `SseToolCall` is exported.
 - `wrapFetch` endpoint matching is path-segment anchored (a REST URL
   containing `messages` passes through untouched) and covers Gemini
   `generateContent`/`streamGenerateContent?alt=sse`. Replay preserves

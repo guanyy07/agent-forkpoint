@@ -207,12 +207,16 @@ export interface SseAggregate {
   /** Anthropic input_json_delta fragments, kept out of `content`. */
   toolInputJson?: string;
   /**
-   * Streamed tool calls in first-appearance order: OpenAI
+   * Streamed tool calls in first-appearance order: OpenAI Chat
    * `delta.tool_calls` (grouped by `index`, argument fragments
-   * concatenated) and Anthropic `tool_use` blocks (`content_block_start`
-   * name + `input_json_delta` fragments). Provider call ids are
-   * deliberately dropped — they are random per run and would turn every
-   * diff into false-positive drift; name + arguments are the semantics.
+   * concatenated), OpenAI Responses `function_call` /
+   * `custom_tool_call` output items (grouped by `output_index`),
+   * Anthropic `tool_use` blocks (`content_block_start` name +
+   * `input_json_delta` fragments) and Gemini `functionCall` parts
+   * (complete per part; `args` object serialized as JSON text).
+   * Provider call ids are deliberately dropped — they are random per
+   * run and would turn every diff into false-positive drift; name +
+   * arguments are the semantics.
    */
   toolCalls?: SseToolCall[];
   finishReason?: string;
@@ -221,7 +225,17 @@ export interface SseAggregate {
   error?: string;
 }
 
-/** Aggregate an OpenAI/Anthropic-style SSE stream into its semantic parts. */
+/**
+ * Aggregate an SSE stream into its semantic parts. Shapes covered:
+ * OpenAI Chat Completions, OpenAI Responses, Anthropic Messages and
+ * Gemini `streamGenerateContent` — the endpoint families `wrapFetch`
+ * records. Every recorded family must aggregate, or diff compares two
+ * empty aggregates and a changed text/tool call reads as "identical"
+ * (the recorded raw chunks are transport, deliberately not diffed).
+ * Reasoning/thinking deltas are excluded throughout: they are not the
+ * trajectory the agent acts on and would false-flag diffs. Refusal
+ * text counts as content — a refusal replacing an answer is drift.
+ */
 export function aggregateSSE(text: string): SseAggregate {
   let content = "";
   let toolInputJson = "";
@@ -246,6 +260,7 @@ export function aggregateSSE(text: string): SseAggregate {
       const choices = j["choices"] as Array<Record<string, unknown>> | undefined;
       const delta = choices?.[0]?.["delta"] as Record<string, unknown> | undefined;
       if (typeof delta?.["content"] === "string") content += delta["content"];
+      if (typeof delta?.["refusal"] === "string") content += delta["refusal"];
       const fr = choices?.[0]?.["finish_reason"];
       if (typeof fr === "string") finishReason = fr;
       // OpenAI streamed tool calls: fragments arrive per `index`, often
@@ -276,6 +291,82 @@ export function aggregateSSE(text: string): SseAggregate {
           if (typeof block["name"] === "string" && block["name"]) slot.name = block["name"];
         }
       }
+      // Gemini streamGenerateContent: candidates[0].content.parts[] —
+      // text parts (thought parts are reasoning, excluded) and complete
+      // functionCall parts (args is an object, not fragments). A blocked
+      // prompt returns HTTP 200 with promptFeedback.blockReason and no
+      // candidates; that is an error outcome, not an empty answer.
+      const candidates = j["candidates"] as Array<Record<string, unknown>> | undefined;
+      const candidate = Array.isArray(candidates) ? candidates[0] : undefined;
+      if (candidate && typeof candidate === "object") {
+        const parts = (candidate["content"] as Record<string, unknown> | undefined)?.["parts"] as
+          Array<Record<string, unknown>> | undefined;
+        if (Array.isArray(parts)) {
+          for (const part of parts) {
+            if (part === null || typeof part !== "object") continue;
+            if (typeof part["text"] === "string" && part["thought"] !== true) content += part["text"];
+            const fc = part["functionCall"] as Record<string, unknown> | undefined;
+            if (fc && typeof fc === "object") {
+              const slot = toolSlot(`gem:${toolCalls.length}`);
+              if (typeof fc["name"] === "string" && fc["name"]) slot.name = fc["name"];
+              slot.arguments = typeof fc["args"] === "string"
+                ? fc["args"] : JSON.stringify(fc["args"] ?? {});
+            }
+          }
+        }
+        if (typeof candidate["finishReason"] === "string") finishReason = candidate["finishReason"];
+      }
+      const blockReason = (j["promptFeedback"] as Record<string, unknown> | undefined)?.["blockReason"];
+      if (typeof blockReason === "string" && blockReason) error = `prompt blocked: ${blockReason}`;
+      const usageMeta = j["usageMetadata"] as Record<string, unknown> | undefined;
+      if (usageMeta && typeof usageMeta === "object") {
+        // Map to the input_tokens/output_tokens keys usage accounting
+        // reads; promptTokenCount alone would silently drop token cost.
+        const mapped: Record<string, number> = {};
+        if (typeof usageMeta["promptTokenCount"] === "number") mapped["input_tokens"] = usageMeta["promptTokenCount"];
+        if (typeof usageMeta["candidatesTokenCount"] === "number") mapped["output_tokens"] = usageMeta["candidatesTokenCount"];
+        if (Object.keys(mapped).length) usage = { ...(usage ?? {}), ...mapped };
+      }
+      // OpenAI Responses: typed events, `delta` is a plain string.
+      // function_call / custom_tool_call items announce their name in
+      // output_item.added; argument/input fragments key by output_index
+      // (item_id is a random provider id, used only as a grouping key
+      // fallback and never stored). output_item.done repeats the complete
+      // arguments — take them only when no fragments were seen, or the
+      // arguments would double.
+      const type = typeof j["type"] === "string" ? j["type"] : "";
+      if ((type === "response.output_text.delta" || type === "response.refusal.delta") &&
+          typeof j["delta"] === "string") {
+        content += j["delta"];
+      }
+      const respSlot = (): SseToolCall => toolSlot(
+        `resp:${typeof j["output_index"] === "number" ? j["output_index"]
+          : typeof j["item_id"] === "string" ? j["item_id"] : toolCalls.length}`);
+      if ((type === "response.function_call_arguments.delta" ||
+           type === "response.custom_tool_call_input.delta") && typeof j["delta"] === "string") {
+        respSlot().arguments += j["delta"];
+      }
+      if (type === "response.output_item.added" || type === "response.output_item.done") {
+        const item = j["item"] as Record<string, unknown> | undefined;
+        if (item && (item["type"] === "function_call" || item["type"] === "custom_tool_call")) {
+          const slot = respSlot();
+          if (typeof item["name"] === "string" && item["name"]) slot.name = item["name"];
+          const whole = item["type"] === "function_call" ? item["arguments"] : item["input"];
+          if (type === "response.output_item.done" && !slot.arguments && typeof whole === "string") {
+            slot.arguments = whole;
+          }
+        }
+      }
+      if (type === "response.completed" || type === "response.incomplete" || type === "response.failed") {
+        const resp = j["response"] as Record<string, unknown> | undefined;
+        const incomplete = (resp?.["incomplete_details"] as Record<string, unknown> | undefined)?.["reason"];
+        if (typeof incomplete === "string") finishReason = incomplete;
+        else if (typeof resp?.["status"] === "string") finishReason = resp["status"];
+        const respError = resp?.["error"] as Record<string, unknown> | undefined;
+        if (type === "response.failed") {
+          error = typeof respError?.["message"] === "string" ? respError["message"] : "response failed";
+        }
+      }
       const d = j["delta"] as Record<string, unknown> | undefined;
       if (typeof d?.["text"] === "string") content += d["text"];
       if (typeof d?.["partial_json"] === "string") {
@@ -286,10 +377,13 @@ export function aggregateSSE(text: string): SseAggregate {
       if (typeof d?.["stop_reason"] === "string") finishReason = d["stop_reason"];
       if (j["type"] === "error" || j["error"] !== undefined) {
         const e = j["error"] as Record<string, unknown> | string | undefined;
+        // Responses error events carry `message` at the top level.
         error = typeof e === "string" ? e
-          : typeof e?.["message"] === "string" ? e["message"] : "inline stream error";
+          : typeof e?.["message"] === "string" ? e["message"]
+          : typeof j["message"] === "string" ? j["message"] : "inline stream error";
       }
-      const u = (j["usage"] ?? (j["message"] as Record<string, unknown> | undefined)?.["usage"]) as
+      const u = (j["usage"] ?? (j["message"] as Record<string, unknown> | undefined)?.["usage"] ??
+        (j["response"] as Record<string, unknown> | undefined)?.["usage"]) as
         Record<string, number> | undefined;
       if (u && typeof u === "object") usage = { ...(usage ?? {}), ...u };
     } catch { /* non-JSON data line: counted, not aggregated */ }
