@@ -145,33 +145,54 @@ function redactInner(value: unknown, depth: number, seen: Set<object>): unknown 
 
 const NOISE_KEY = /^(request[-_]?id|x-request-id|trace[-_]?id|span[-_]?id|timestamp|created[-_]?at|id)$/i;
 
-/** Strip volatile noise (ids, timestamps) that would make fingerprints drift. */
-export function stripNoise(value: unknown, ignorePaths: string[] = [], path = ""): unknown {
-  return stripInner(value, new Set(ignorePaths), path, 0, new Set());
+/**
+ * Strip volatile noise (ids, timestamps) that would make fingerprints drift.
+ * The top-level noise keys and `__`-prefixed keys are LLM-envelope noise
+ * (provider request ids, internal markers like `__live`). With
+ * `semantic: true` the value is user semantics instead — MCP tool
+ * arguments/results, tool schemas — where a top-level `id` or `timestamp`
+ * is the call itself (`get_user({id: 2})` must not fingerprint as
+ * `get_user({})` and replay user 1's recorded result), so only the
+ * caller's explicit `ignorePaths` are stripped.
+ */
+export function stripNoise(
+  value: unknown, ignorePaths: string[] = [], path = "",
+  opts: { semantic?: boolean } = {},
+): unknown {
+  return stripInner(value, new Set(ignorePaths), path, 0, new Set(), opts.semantic === true);
 }
-function stripInner(value: unknown, ignore: Set<string>, path: string, depth: number, seen: Set<object>): unknown {
+function stripInner(
+  value: unknown, ignore: Set<string>, path: string, depth: number,
+  seen: Set<object>, semantic: boolean,
+): unknown {
   if (value === null || typeof value !== "object" || value instanceof Date) return value;
   guardDepth(depth);
   if (seen.has(value)) throw new Error("circular structure cannot be stripped");
   seen.add(value);
   try {
-    if (Array.isArray(value)) return value.map((v, i) => stripInner(v, ignore, `${path}.${i}`, depth + 1, seen));
+    if (Array.isArray(value)) {
+      return value.map((v, i) => stripInner(v, ignore, `${path}.${i}`, depth + 1, seen, semantic));
+    }
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       const p = path ? `${path}.${k}` : k;
-      if (k.startsWith("__")) continue;
-      if (NOISE_KEY.test(k) && path === "") continue;
+      if (!semantic && k.startsWith("__")) continue;
+      if (!semantic && NOISE_KEY.test(k) && path === "") continue;
       if (ignore.has(p) || ignore.has(k)) continue;
-      setOwn(out, k, stripInner(v, ignore, p, depth + 1, seen));
+      setOwn(out, k, stripInner(v, ignore, p, depth + 1, seen, semantic));
     }
     return out;
   } finally { seen.delete(value); }
 }
 
 /** Prepare a request for storage + fingerprinting. Redaction happens first. */
-export function prepare(value: unknown, opts: { redact?: boolean; ignorePaths?: string[] } = {}): unknown {
+export function prepare(
+  value: unknown,
+  opts: { redact?: boolean; ignorePaths?: string[]; semantic?: boolean } = {},
+): unknown {
   const redacted = opts.redact === false ? value : redactValue(value);
-  return stripNoise(redacted, opts.ignorePaths ?? []);
+  return stripNoise(redacted, opts.ignorePaths ?? [], "",
+    opts.semantic === undefined ? {} : { semantic: opts.semantic });
 }
 
 export function fingerprint(prepared: unknown): string {

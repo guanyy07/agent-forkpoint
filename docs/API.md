@@ -235,6 +235,12 @@ listed here is internal and may change in any release.
   may be added in minor releases; removing one is a major bump.
 - `canonical`/`redactValue`/`stripNoise` reject circular structures
   and nesting deeper than 256 levels with a thrown `Error`.
+  `stripNoise`/`prepare` accept `{ semantic: true }`: the value is user
+  semantics (MCP tool arguments/results, tool schemas), so top-level
+  noise-named keys (`id`, `timestamp`, …) and `__`-prefixed keys are
+  kept and only explicit `ignorePaths` are stripped. The recorder uses
+  it for `mcp` events and tool schemas; LLM envelopes keep the default
+  noise stripping.
 - `aggregateSSE` also returns `toolCalls` (OpenAI Chat `delta.tool_calls` /
   legacy `function_call`, OpenAI Responses `function_call` /
   `custom_tool_call` items, Anthropic `tool_use` blocks, Gemini

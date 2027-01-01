@@ -416,9 +416,12 @@ completion is swallowed rather than double-recorded.
 Matching is by canonical request fingerprint (noise-stripped, redacted,
 key-sorted) plus **exact occurrence**, so polling the same tool
 (`pending → done`) replays correctly even when identical calls complete
-out of order. Volatile fields can be excluded with
-`ignorePaths: ["date"]` — system prompts containing "Today is …" are the
-usual suspect.
+out of order. Noise stripping (top-level `id`/`request_id`/`timestamp`/…
+and `__`-prefixed keys) applies to LLM envelopes only — MCP tool
+arguments and results are recorded verbatim, so `get_user({id: 2})`
+never replays user 1's frozen result. Volatile fields can be excluded
+with `ignorePaths: ["date"]` — system prompts containing "Today is …"
+are the usual suspect.
 
 ## Concurrency
 

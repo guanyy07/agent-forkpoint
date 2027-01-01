@@ -303,7 +303,10 @@ export class FlightRecorder {
     // Everything here runs synchronously in call order, so
     // startSeq/occurrence/attempt reflect initiation, not completion.
     const startSeq = this.nextStartSeq++;
-    const prepared = prepare(request, this.opts);
+    // MCP arguments are semantics, not an LLM envelope: a top-level
+    // `id`/`timestamp` argument must reach the fingerprint (see
+    // stripNoise), or frozen replay serves another call's result.
+    const prepared = prepare(request, { ...this.opts, semantic: kind === "mcp" });
     const matchKey = fingerprint({ kind, tool: label.tool ?? null, request: prepared });
     const occurrence = this.seen.get(matchKey) ?? 0;
     this.seen.set(matchKey, occurrence + 1);
@@ -420,7 +423,9 @@ export class FlightRecorder {
   }
 
   private pushLive(ctx: CallContext, response: unknown, status: TraceEvent["status"]): void {
-    const prepared = prepare(response, this.opts);
+    // Same split as the request side: an MCP result's top-level `id`
+    // is data the diff must see; an LLM response's is provider noise.
+    const prepared = prepare(response, { ...this.opts, semantic: ctx.kind === "mcp" });
     const event: TraceEvent = {
       type: "event", seq: ctx.startSeq, startSeq: ctx.startSeq, endSeq: this.nextEndSeq++,
       kind: ctx.kind,
@@ -756,7 +761,7 @@ export class FlightRecorder {
    * strict-replay can serve `listTools` without the live server.
    */
   noteToolSchemas(tools: unknown): string {
-    const prepared = prepare(tools, this.opts);
+    const prepared = prepare(tools, { ...this.opts, semantic: true });
     const hash = sha256(canonical(prepared));
     this.opts = { ...this.opts, toolSchemasHash: hash, toolSchemas: prepared };
     return hash;

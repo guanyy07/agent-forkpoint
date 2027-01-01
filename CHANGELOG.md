@@ -5,6 +5,18 @@
 Post-0.4.0 work (Roadmap Phase 6 hardening and the inspect/verify/report
 APIs below) ships in 0.5.0; the published 0.4.0 predates it.
 
+- MCP tool arguments/results are no longer noise-stripped as if they
+  were LLM envelopes: a top-level `id`/`timestamp`/`request_id`/… (or
+  `__`-prefixed) key in tool args was dropped before fingerprinting
+  and recording, so `get_user({id: 2})` fingerprinted as
+  `get_user({})` — frozen replay silently served user 1's recorded
+  result, and diff called an id change **identical**. Tool args,
+  tool results and tool schemas now keep those keys (only explicit
+  `ignorePaths` strip); LLM requests/responses keep envelope-noise
+  stripping. Cassettes recorded with noise-named top-level tool args
+  will replay-miss (fail-closed) against this version — re-record
+  them; the old cassette had already lost the argument.
+
 - Stream aggregation now covers every endpoint family `wrapFetch`
   records: `aggregateSSE` previously understood only OpenAI Chat
   Completions and Anthropic Messages, so Gemini

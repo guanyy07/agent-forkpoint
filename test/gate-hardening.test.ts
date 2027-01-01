@@ -513,3 +513,62 @@ test("matrixHtml: search/sort/theme controls, counts, CSP, escaped labels", () =
   assert.ok(!html.includes("<script>alert(1)</script>"), "labels are escaped");
   assert.ok(!/https?:\/\//.test(html), "no external assets");
 });
+
+// --- MCP arguments/results are semantics, not LLM-envelope noise ---
+
+test("tool args: top-level id/timestamp reach the fingerprint (no wrong frozen result)", async () => {
+  const rec = new FlightRecorder({ mode: "record" });
+  await rec.tool("get_user", { id: 1 }, async () => ({ id: 1, name: "alice" }));
+  const baseline = rec.trace();
+  // Recorded verbatim, not stripped to {} / {name} as envelope noise.
+  assert.deepEqual(baseline.events[0]!.request, { id: 1 });
+  assert.deepEqual(baseline.events[0]!.response, { id: 1, name: "alice" });
+
+  // Frozen replay of a different id must miss (fail-closed), never
+  // silently serve user 1's recorded result for user 2.
+  const frozen = new FlightRecorder({ mode: "frozen-tools", baseline });
+  let liveCalled = false;
+  await assert.rejects(
+    frozen.tool("get_user", { id: 2 }, async () => {
+      liveCalled = true;
+      return { id: 2, name: "bob" };
+    }),
+    /replay miss/,
+  );
+  assert.equal(liveCalled, false, "frozen miss must not execute the live tool");
+  // The recorded id still replays.
+  const frozen2 = new FlightRecorder({ mode: "frozen-tools", baseline });
+  assert.deepEqual(
+    await frozen2.tool("get_user", { id: 1 }, async () => ({ id: 1, name: "live" })),
+    { id: 1, name: "alice" },
+  );
+
+  // Diff sees the id change on both sides instead of "identical".
+  const cand = new FlightRecorder({ mode: "record" });
+  await cand.tool("get_user", { id: 2, timestamp: "2027-01-02T00:00:00Z" },
+    async () => ({ id: 2, name: "alice" }));
+  const diff = diffTraces(baseline, cand.trace());
+  assert.equal(diff.verdict, "drift");
+  assert.equal(diff.entries[0]!.status, "arg-drift");
+  assert.ok(diff.entries[0]!.differingPaths?.includes("id"));
+});
+
+test("tool args: explicit ignorePaths still opts a field out; LLM envelope noise unchanged", async () => {
+  // A caller who knows a tool arg is volatile can still ignore it.
+  const rec = new FlightRecorder({ mode: "record", ignorePaths: ["timestamp"] });
+  await rec.tool("search", { q: "x", timestamp: "t1" }, async () => ({ hits: 1 }));
+  const replay = new FlightRecorder({
+    mode: "strict-replay", baseline: rec.trace(), ignorePaths: ["timestamp"],
+  });
+  assert.deepEqual(
+    await replay.tool("search", { q: "x", timestamp: "t2" }, async () => ({ hits: 2 })),
+    { hits: 1 },
+  );
+
+  // LLM requests/responses keep envelope-noise stripping (provider ids).
+  const llm = new FlightRecorder({ mode: "record" });
+  await llm.llm({ model: "m", request_id: "r1", messages: [] },
+    async () => ({ id: "chatcmpl-1", text: "x" }));
+  assert.deepEqual(llm.trace().events[0]!.request, { model: "m", messages: [] });
+  assert.deepEqual(llm.trace().events[0]!.response, { text: "x" });
+});
