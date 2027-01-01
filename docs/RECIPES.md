@@ -48,9 +48,12 @@ forkpoint matrix traces/baseline.jsonl \
 ```
 
 Output is a Markdown verdict table (first fork, drift steps, tokens,
-Δ tokens) or `--json`. **Warn-only by default** — exit code stays 0
-unless you pass `--fail-on warn|fatal`. Matrix reds are sampling
-signals; the deterministic gate remains strict-replay / `diff`.
+Δ tokens), `--json`, `--html out.html`, or `--junit out.xml` (JUnit
+XML for GitLab/Jenkins, one testcase per variant, failures matching
+the `--fail-on` gate — so none by default). **Warn-only by
+default** — exit code stays 0 unless you pass
+`--fail-on warn|fatal`. Matrix reds are sampling signals; the
+deterministic gate remains strict-replay / `diff`.
 
 ## Workspace fingerprint in the header (Phase 3, lite)
 

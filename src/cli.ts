@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { diffHtml, diffJunit, diffMarkdown, diffReport, diffTraces, firstDivergence, formatFirstDivergence } from "./diff.js";
 import { inspectTrace, verifyTraceText } from "./inspect.js";
 import { atomicWriteFile, migrateTrace, readTrace, serializeTrace } from "./store.js";
-import { matrixHtml, matrixMarkdown, matrixReport } from "./matrix.js";
+import { matrixHtml, matrixJunit, matrixMarkdown, matrixReport } from "./matrix.js";
 import { traceToOtlp } from "./otel.js";
 
 /** Kept in sync with package.json by test/cli-interface.test.ts (the
@@ -33,8 +33,12 @@ Usage:
   forkpoint accept <candidate.jsonl> <baseline.jsonl> [--allow-secrets]
                                                 Promote candidate to baseline (refuses un-redacted secrets)
   forkpoint migrate <trace.jsonl> [out.jsonl]   Upgrade a v1 cassette to schema v2 (default: in place)
-  forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--html <out.html>] [--fail-on never|warn|fatal]
-                                                Multi-variant verdict table (warn-only unless --fail-on)
+  forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--html <out.html>]
+                 [--junit <out.xml>] [--fail-on never|warn|fatal]
+                                                Multi-variant verdict table (warn-only unless --fail-on;
+                                                --junit writes JUnit XML, one testcase per variant,
+                                                failures = variants at/above --fail-on, same gate
+                                                as exit 1 — so none by default)
   forkpoint export-otel <trace.jsonl> [--service <name>] [--out <file.otlp.json>]
                                                 Export as OTLP/JSON spans (GenAI core
                                                 attributes) for an OTel Collector;
@@ -58,7 +62,7 @@ const ALLOWED_FLAGS: Record<string, { bool: string[]; value: string[] }> = {
   verify: { bool: [], value: [] },
   accept: { bool: ["--allow-secrets"], value: [] },
   migrate: { bool: [], value: [] },
-  matrix: { bool: ["--json"], value: ["--fail-on", "--html"] },
+  matrix: { bool: ["--json"], value: ["--fail-on", "--html", "--junit"] },
   "export-otel": { bool: [], value: ["--service", "--out"] },
 };
 
@@ -263,15 +267,34 @@ function main(argv: string[]): void {
       });
       const rows = matrixReport(baseline, candidates.map(({ label, trace }) => ({ label, trace })));
       const matrixHtmlOut = flag("--html");
+      const matrixJunitOut = flag("--junit");
+      // All clobber checks before any write, as in diff: a refused
+      // --junit must not leave a fresh --html behind (or vice versa).
+      if (matrixHtmlOut &&
+          (sameFile(matrixHtmlOut, basePath) || candidates.some((c) => sameFile(matrixHtmlOut, c.path)))) {
+        fail("--html output must not overwrite an input trace");
+      }
+      if (matrixJunitOut &&
+          (sameFile(matrixJunitOut, basePath) || candidates.some((c) => sameFile(matrixJunitOut, c.path)))) {
+        fail("--junit output must not overwrite an input trace");
+      }
+      if (matrixHtmlOut && matrixJunitOut && sameFile(matrixHtmlOut, matrixJunitOut)) {
+        fail("--html and --junit outputs must be different files");
+      }
       if (matrixHtmlOut) {
-        if (sameFile(matrixHtmlOut, basePath) || candidates.some((c) => sameFile(matrixHtmlOut, c.path))) {
-          fail("--html output must not overwrite an input trace");
-        }
         atomicWriteFile(matrixHtmlOut, matrixHtml(rows, basePath));
         console.error(`HTML report written to ${matrixHtmlOut}`);
       }
+      if (matrixJunitOut) {
+        atomicWriteFile(matrixJunitOut, matrixJunit(rows, {
+          failOn: failOn as "fatal" | "warn" | "never",
+          baselineLabel: basePath,
+          candidateLabels: Object.fromEntries(candidates.map((c) => [c.label, c.path])),
+        }));
+        console.error(`JUnit report written to ${matrixJunitOut}`);
+      }
       if (flags.has("--json")) console.log(JSON.stringify(rows, null, 2));
-      else if (!matrixHtmlOut) process.stdout.write(matrixMarkdown(rows, basePath));
+      else if (!matrixHtmlOut && !matrixJunitOut) process.stdout.write(matrixMarkdown(rows, basePath));
       const bad = failOn === "warn" ? rows.some((r) => r.verdict !== "identical")
         : failOn === "fatal" ? rows.some((r) => r.verdict === "fatal-drift")
         : false;

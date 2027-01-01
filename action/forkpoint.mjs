@@ -1157,6 +1157,79 @@ apply();
 </body></html>
 `;
 }
+function matrixJunit(rows, opts = {}) {
+  const failOn = opts.failOn ?? "never";
+  if (failOn !== "fatal" && failOn !== "warn" && failOn !== "never") {
+    throw new Error(`matrixJunit: failOn must be fatal|warn|never, got "${String(failOn)}"`);
+  }
+  const gated = (r) => failOn === "warn" ? r.verdict !== "identical" : failOn === "fatal" ? r.verdict === "fatal-drift" : false;
+  const detail = (r) => {
+    const driftSteps = r.summary["arg-drift"] + r.summary["output-drift"] + r.summary.added + r.summary.removed + r.summary["order-drift"];
+    const candidate = opts.candidateLabels?.[r.label];
+    return [
+      `variant: ${r.label}`,
+      ...typeof candidate === "string" ? [`candidate: ${candidate}`] : [],
+      `verdict: ${r.verdict} \xB7 fail-on: ${failOn}`,
+      r.firstFork === null ? "first fork: none" : `first fork: #${r.firstFork}${r.firstForkLabel ? ` ${r.firstForkLabel}` : ""}`,
+      `drift steps: ${driftSteps} (same ${r.summary.same} \xB7 arg-drift ${r.summary["arg-drift"]} \xB7 output-drift ${r.summary["output-drift"]} \xB7 added ${r.summary.added} \xB7 removed ${r.summary.removed} \xB7 order-drift ${r.summary["order-drift"]})`,
+      `tokens: ${r.tokens} \xB7 \u0394 tokens: ` + (r.tokenDeltaPct === null || !Number.isFinite(r.tokenDeltaPct) ? "\u2014" : `${r.tokenDeltaPct >= 0 ? "+" : ""}${r.tokenDeltaPct.toFixed(1)}%`)
+    ];
+  };
+  const cases = rows.map((r) => {
+    if (gated(r)) {
+      return { name: r.label, failure: {
+        message: `${r.label}: ${r.verdict}` + (r.firstFork === null ? "" : `, first fork #${r.firstFork}${r.firstForkLabel ? ` ${r.firstForkLabel}` : ""}`),
+        type: r.verdict,
+        body: detail(r).join("\n")
+      } };
+    }
+    return { name: r.label, systemOut: r.verdict === "identical" ? `Identical to baseline.
+${detail(r).join("\n")}` : `Drift below the fail-on gate (fail-on=${failOn}): reported, not failing.
+` + detail(r).join("\n") };
+  });
+  if (cases.length === 0) {
+    cases.push({
+      name: "matrix (no variants)",
+      systemOut: "No variants to compare against the baseline."
+    });
+  }
+  const failures = cases.filter((c) => c.failure !== void 0).length;
+  const counts = `tests="${cases.length}" failures="${failures}" errors="0" skipped="0" time="0"`;
+  const properties = [
+    ["fail-on", failOn],
+    ...opts.baselineLabel !== void 0 ? [["baseline", opts.baselineLabel]] : [],
+    ["variants", String(rows.length)],
+    ["identical", String(rows.filter((r) => r.verdict === "identical").length)],
+    ["drift", String(rows.filter((r) => r.verdict === "drift").length)],
+    ["fatal-drift", String(rows.filter((r) => r.verdict === "fatal-drift").length)]
+  ];
+  const lines = [
+    `<?xml version="1.0" encoding="UTF-8"?>`,
+    `<testsuites ${counts}>`,
+    `  <testsuite name="${xmlAttr(opts.suiteName ?? "agent-forkpoint trajectory matrix")}" ${counts}>`,
+    `    <properties>`,
+    ...properties.map(([k, v]) => `      <property name="${xmlAttr(k)}" value="${xmlAttr(v)}"/>`),
+    `    </properties>`
+  ];
+  for (const c of cases) {
+    const open = `    <testcase name="${xmlAttr(c.name)}" classname="agent-forkpoint.matrix" time="0"`;
+    if (c.failure) {
+      lines.push(
+        `${open}>`,
+        `      <failure message="${xmlAttr(c.failure.message)}" type="${xmlAttr(c.failure.type)}">${xmlText(c.failure.body)}</failure>`,
+        `    </testcase>`
+      );
+    } else {
+      lines.push(
+        `${open}>`,
+        `      <system-out>${xmlText(c.systemOut ?? "")}</system-out>`,
+        `    </testcase>`
+      );
+    }
+  }
+  lines.push(`  </testsuite>`, `</testsuites>`);
+  return lines.join("\n") + "\n";
+}
 
 // src/otel.ts
 var attrs = (entries) => entries.filter(([, v]) => v !== void 0).map(([key, v]) => ({
@@ -1301,8 +1374,12 @@ Usage:
   forkpoint accept <candidate.jsonl> <baseline.jsonl> [--allow-secrets]
                                                 Promote candidate to baseline (refuses un-redacted secrets)
   forkpoint migrate <trace.jsonl> [out.jsonl]   Upgrade a v1 cassette to schema v2 (default: in place)
-  forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--html <out.html>] [--fail-on never|warn|fatal]
-                                                Multi-variant verdict table (warn-only unless --fail-on)
+  forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--html <out.html>]
+                 [--junit <out.xml>] [--fail-on never|warn|fatal]
+                                                Multi-variant verdict table (warn-only unless --fail-on;
+                                                --junit writes JUnit XML, one testcase per variant,
+                                                failures = variants at/above --fail-on, same gate
+                                                as exit 1 \u2014 so none by default)
   forkpoint export-otel <trace.jsonl> [--service <name>] [--out <file.otlp.json>]
                                                 Export as OTLP/JSON spans (GenAI core
                                                 attributes) for an OTel Collector;
@@ -1324,7 +1401,7 @@ var ALLOWED_FLAGS = {
   verify: { bool: [], value: [] },
   accept: { bool: ["--allow-secrets"], value: [] },
   migrate: { bool: [], value: [] },
-  matrix: { bool: ["--json"], value: ["--fail-on", "--html"] },
+  matrix: { bool: ["--json"], value: ["--fail-on", "--html", "--junit"] },
   "export-otel": { bool: [], value: ["--service", "--out"] }
 };
 function sameFile(a, b) {
@@ -1538,15 +1615,30 @@ function main(argv) {
       });
       const rows = matrixReport(baseline, candidates.map(({ label: label2, trace }) => ({ label: label2, trace })));
       const matrixHtmlOut = flag("--html");
+      const matrixJunitOut = flag("--junit");
+      if (matrixHtmlOut && (sameFile(matrixHtmlOut, basePath) || candidates.some((c) => sameFile(matrixHtmlOut, c.path)))) {
+        fail("--html output must not overwrite an input trace");
+      }
+      if (matrixJunitOut && (sameFile(matrixJunitOut, basePath) || candidates.some((c) => sameFile(matrixJunitOut, c.path)))) {
+        fail("--junit output must not overwrite an input trace");
+      }
+      if (matrixHtmlOut && matrixJunitOut && sameFile(matrixHtmlOut, matrixJunitOut)) {
+        fail("--html and --junit outputs must be different files");
+      }
       if (matrixHtmlOut) {
-        if (sameFile(matrixHtmlOut, basePath) || candidates.some((c) => sameFile(matrixHtmlOut, c.path))) {
-          fail("--html output must not overwrite an input trace");
-        }
         atomicWriteFile(matrixHtmlOut, matrixHtml(rows, basePath));
         console.error(`HTML report written to ${matrixHtmlOut}`);
       }
+      if (matrixJunitOut) {
+        atomicWriteFile(matrixJunitOut, matrixJunit(rows, {
+          failOn,
+          baselineLabel: basePath,
+          candidateLabels: Object.fromEntries(candidates.map((c) => [c.label, c.path]))
+        }));
+        console.error(`JUnit report written to ${matrixJunitOut}`);
+      }
       if (flags.has("--json")) console.log(JSON.stringify(rows, null, 2));
-      else if (!matrixHtmlOut) process.stdout.write(matrixMarkdown(rows, basePath));
+      else if (!matrixHtmlOut && !matrixJunitOut) process.stdout.write(matrixMarkdown(rows, basePath));
       const bad = failOn === "warn" ? rows.some((r) => r.verdict !== "identical") : failOn === "fatal" ? rows.some((r) => r.verdict === "fatal-drift") : false;
       process.exit(bad ? 1 : 0);
     } else if (cmd === "export-otel") {

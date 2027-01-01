@@ -525,8 +525,10 @@ function truncateCodePoints(s: string, cap: number): string {
 }
 
 /** Attribute value: single-line (multi-line context belongs in the
- * failure body), sanitized, capped, escaped. */
-function xmlAttr(s: string, cap = XML_ATTR_CAP): string {
+ * failure body), sanitized, capped, escaped. Exported for matrix.ts
+ * (internal reuse only — not re-exported from index.ts, so the two
+ * JUnit reporters can never drift apart on escaping). */
+export function xmlAttr(s: string, cap = XML_ATTR_CAP): string {
   return truncateCodePoints(xmlChars(s).replace(/[\r\n\t]+/g, " "), cap)
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;").replace(/'/g, "&apos;");
@@ -534,8 +536,8 @@ function xmlAttr(s: string, cap = XML_ATTR_CAP): string {
 
 /** Element text: no CDATA (a literal ]]> in cassette text would break
  * out); plain escaping handles it. CR is a character reference so it
- * survives XML line-ending normalization. */
-function xmlText(s: string, cap = XML_TEXT_CAP): string {
+ * survives XML line-ending normalization. Internal reuse: see xmlAttr. */
+export function xmlText(s: string, cap = XML_TEXT_CAP): string {
   return truncateCodePoints(xmlChars(s), cap)
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
     .replace(/\r/g, "&#13;");

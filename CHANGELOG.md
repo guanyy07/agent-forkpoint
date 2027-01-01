@@ -19,8 +19,23 @@ APIs below) ships in 0.5.0; the published 0.4.0 predates it.
   single-line, over-long fields truncate by code points with a visible
   marker, counts derive from the emitted nodes, `time="0"`. Atomic
   write; refuses to overwrite an input trace or share the `--html`
-  path. `matrix --junit` deliberately not yet (matrix is warn-only
-  sampling; `diff` is the gate).
+  path.
+- Matrix JUnit reporter: `forkpoint matrix <baseline>
+  <label=candidate>... --junit <out.xml>` (library:
+  `matrixJunit(matrixReport(...), { failOn, suiteName, baselineLabel,
+  candidateLabels })`), same dialect as `diff --junit` — one
+  testsuite, one testcase per variant (name = label), first fork /
+  drift steps / tokens + Δ tokens in the per-variant detail. The
+  warn-only default is preserved in the report itself: default
+  `--fail-on never` means zero failures and exit 0 even when
+  variants drifted (drift annotated in `<system-out>`, never
+  `<skipped>`); `--fail-on warn|fatal` turns drifted variants into
+  `<failure>`s exactly when the CLI exits 1. Same XML hardening,
+  atomic write and clobber refusals as `diff --junit` (input traces
+  and the `--html` path); `--junit` alone suppresses the Markdown
+  stdout, `--json` still prints alongside. Validated against a
+  strict XML parser; not yet run inside a real GitLab/Jenkins
+  instance. 153 tests.
 - HTML report filters deepened: write-operation filter + write badges
   (built-in name hints plus declared `--write-tools`, either side of a
   fork counts), fork-state filter (first fork / downstream cascade /

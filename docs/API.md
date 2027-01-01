@@ -87,6 +87,23 @@ listed here is internal and may change in any release.
   never echo values; unparseable text throws).
 - `matrixReport`, `matrixMarkdown`, `matrixHtml` — warn-only by
   default is a frozen product decision, not an implementation detail.
+- `matrixJunit(rows, opts?)` (additive in 0.5.0) — JUnit XML
+  projection of `matrixReport` rows, same dialect as `diffJunit`:
+  one testsuite, one testcase per variant (name = variant label,
+  classname `agent-forkpoint.matrix`). `MatrixJunitOptions`:
+  `failOn` (default `"never"` — the matrix warn-only default, unlike
+  diff's `"fatal"`), `suiteName`, `baselineLabel`, `candidateLabels`
+  (path per label, detail only, never testcase identity). Contract:
+  variants at/above `failOn` are `<failure>`s, drifted variants
+  below it passing testcases with `<system-out>` detail (never
+  `<skipped>`), so failures exist exactly when
+  `matrix --fail-on <same>` exits 1 — zero by default; first fork,
+  drift steps and tokens/Δ tokens ride in the detail;
+  `errors`/`skipped` are 0, `time` is 0, counts derive from the
+  emitted nodes, XML-1.0-illegal characters become U+FFFD, and no
+  request/response bodies appear. Not yet exercised inside a real
+  GitLab/Jenkins instance (validated against a strict XML parser
+  and the documented JUnit shape only).
 - `FlightRecorder#wrapTool(name, fn, opts?)` / `#wrapLlm(fn, opts?)`
   adapters for non-MCP tools / plain LLM functions; same fail-closed
   replay semantics as `tool()` / `llm()`.
@@ -102,8 +119,10 @@ listed here is internal and may change in any release.
   `diff --junit out.xml` (atomic write, refuses to overwrite an input
   trace or share the `--html` path; alone it suppresses the Markdown
   stdout like `--html` does),
-  `inspect --json`, `matrix --html out.html` (refuses to overwrite any
-  input trace; duplicate labels rejected),
+  `inspect --json`, `matrix --html out.html` / `matrix --junit out.xml`
+  (both refuse to overwrite any input trace or share one output path;
+  duplicate labels rejected; `--junit` alone suppresses the Markdown
+  stdout like `--html`, `--json` still prints alongside it),
   `export-otel <trace> [--service name] [--out file]` (OTLP/JSON spans
   via library `traceToOtlp`; request/response bodies never exported;
   stdout when `--out` is omitted), `accept [--allow-secrets]`

@@ -149,7 +149,7 @@ git bisect reset</code></pre>
 <p>Record one candidate per model/prompt variant (frozen tools), then compare them all against the baseline:</p>
 <pre><code>forkpoint matrix traces/baseline.jsonl \
   gpt-x=traces/gpt-x.jsonl claude-y=traces/claude-y.jsonl ds-z=traces/ds-z.jsonl</code></pre>
-<p>Output is a Markdown verdict table (first fork, drift steps, tokens, Δ tokens), <code>--json</code> for dashboards, or <code>--html out.html</code> for a report. <strong>Warn-only by default</strong> — the exit code stays <code>0</code> unless you pass <code>--fail-on warn|fatal</code>. Matrix reds are sampling signals; the deterministic gate remains strict-replay / <code>diff</code>.</p>
+<p>Output is a Markdown verdict table (first fork, drift steps, tokens, Δ tokens), <code>--json</code> for dashboards, <code>--html out.html</code> for a report, or <code>--junit out.xml</code> for GitLab/Jenkins test-report UIs (one testcase per variant; failures match the <code>--fail-on</code> gate exactly, so none by default). <strong>Warn-only by default</strong> — the exit code stays <code>0</code> unless you pass <code>--fail-on warn|fatal</code>. Matrix reds are sampling signals; the deterministic gate remains strict-replay / <code>diff</code>.</p>
 <h3 class="subhead">Workspace fingerprint in the header</h3>
 <pre><code>import { FlightRecorder, captureGitFingerprint } from "agent-forkpoint";
 

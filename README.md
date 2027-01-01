@@ -101,7 +101,8 @@ promote a cassette with un-redacted secrets (`--allow-secrets` waives it
 for private baselines).
 `diff`/`inspect` also take `--json`; `diff --write-tools tool1,tool2`
 declares write tools whose names match no built-in write hint;
-`matrix --html out.html` renders the variant table as a report.
+`matrix --html out.html` renders the variant table as a report and
+`matrix --junit out.xml` emits it as JUnit XML (see below).
 
 ## Real demo output
 
@@ -169,8 +170,24 @@ mirror the exit code exactly: drift at/above `--fail-on` is a
 `<failure>`, drift below the gate is a *passing* testcase annotated
 in `<system-out>` (not `<skipped>` — the step was compared), so
 `failures > 0` exactly when the command exits 1. No request/response
-bodies are included. `matrix --junit` is not implemented yet; the
-deterministic gate is `diff`.
+bodies are included.
+
+`forkpoint matrix baseline.jsonl label=candidate.jsonl... --junit
+matrix.xml` (library: `matrixJunit(matrixReport(...), { failOn })`)
+emits the same dialect for a variant matrix: one testsuite, one
+testcase per variant (name = variant label, so CI history keys on the
+label), with first fork, drift steps and tokens/Δ tokens in the
+per-variant detail. Matrix stays warn-only: the default gate is
+`--fail-on never`, so a plain `matrix --junit` report has zero
+failures and exits 0 even when variants drifted (drifted variants are
+passing testcases annotated in `<system-out>`, never `<skipped>`);
+pass `--fail-on warn|fatal` to make drifted variants `<failure>`s,
+again exactly when the command exits 1. The deterministic gate
+remains `diff`; matrix reds are sampling signals. Honest boundary:
+the XML is validated against a strict parser and the JUnit shape
+GitLab/Jenkins document, but neither `diff --junit` nor
+`matrix --junit` has been run inside a real GitLab/Jenkins instance
+yet — if your CI's reporter disagrees, that is a bug report we want.
 
 GitLab CI:
 
@@ -199,7 +216,8 @@ for stability): `diffTraces` / `diffMarkdown` / `diffHtml` /
 `diffReport` (JSON report) / `diffJunit` (JUnit XML projection of the
 report), `inspectTrace` (aggregate stats),
 `verifyTrace` / `verifyTraceText` (secret-shape + secret-key scan),
-`matrixReport` / `matrixMarkdown` / `matrixHtml`, plus adapters
+`matrixReport` / `matrixMarkdown` / `matrixHtml` / `matrixJunit`,
+plus adapters
 `recorder.wrapTool(name, fn)` / `recorder.wrapLlm(fn)` for non-MCP
 tools and experimental `interceptors: [{ onEvent }]` observers
 (redacted copies; cannot veto, transform, or break the agent).
