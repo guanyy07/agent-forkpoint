@@ -51,7 +51,9 @@ the difference between a demo and a tool someone can adopt.
 
 ### 1.2 GitHub Action — PR comment gate 🚧
 - [x] Composite `action.yml` at repo root: inputs `baseline`, `candidate`,
-      `fail-on` (fatal|warn|never), `comment` (bool), `html-artifact`.
+      `fail-on` (fatal|warn|never), `comment` (bool), `token`
+      (defaults to `github.token`; no `html-artifact` input shipped —
+      the HTML report is a CLI `--html` output, not an Action input).
 - [x] Writes diff Markdown to `GITHUB_STEP_SUMMARY` always; posts/updates
       **one** PR comment (hidden marker, update-in-place, no comment spam).
 - [x] Fork-safe: plain `pull_request`, never `pull_request_target`;
@@ -64,16 +66,16 @@ the difference between a demo and a tool someone can adopt.
 - Acceptance: action runs in a real test repo PR; comment updates in place
       on re-push; fork PR does not error.
 
-### 1.3 npm publish preparation ⬜
-- [ ] Confirm name `agent-forkpoint` still free (404 on 2026-12-31);
-      reserve early — publishing a `0.2.0` beats losing the name.
-- [ ] `files` whitelist, `exports` map, types, `bin` shebang executable bit,
-      `prepublishOnly` = typecheck + test; `npm pack --dry-run` audit
-      (no test fixtures, no secrets, size sane).
-- [ ] Provenance (`--provenance` from GitHub Actions) + CHANGELOG discipline.
-- [ ] `npx agent-forkpoint diff …` works from a clean directory.
-- Acceptance: dry-run tarball installs and CLI runs; actual publish waits
-      for owner confirmation + npm account.
+### 1.3 npm publish preparation ✅
+- [x] Name `agent-forkpoint` claimed on npm; `0.4.0` is the published
+      `latest` (2026-12-31). `0.5.0` is prepared in-repo and waits on
+      npm Trusted Publishing binding (owner 2FA) before release.
+- [x] `files` whitelist, `exports` map, types, `bin` shebang,
+      pack audit via
+      `npm run smoke:pack` (see docs/API.md).
+- [x] Publish workflow pushed for Trusted Publishing (provenance via
+      GitHub Actions once bound) + CHANGELOG discipline.
+- [x] `npx agent-forkpoint diff …` from the published package.
 
 **Phase 1 exit criteria:** a stranger can `npm i -D agent-forkpoint`, record
 with a real SDK, and gate a PR — without reading our source.
