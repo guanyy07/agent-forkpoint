@@ -5,6 +5,34 @@
 Post-0.4.0 work (Roadmap Phase 6 hardening and the inspect/verify/report
 APIs below) ships in 0.5.0; the published 0.4.0 predates it.
 
+- GitHub Actions annotations: `forkpoint diff <a> <b> --github`
+  (library: `diffGithubAnnotations(diffReport(...), { failOn,
+  baselineLabel, candidateLabel, maxAnnotations })`) and
+  `forkpoint matrix <baseline> <label=candidate>... --github`
+  (library: `matrixGithubAnnotations(matrixReport(...), { failOn,
+  baselineLabel, candidateLabels, maxAnnotations })`) print
+  workflow-command annotations (`::error` / `::warning` /
+  `::notice`) instead of the Markdown stdout. Same gate semantics
+  as `--junit`: drift at/above `--fail-on` is `::error`, below the
+  gate `::warning`, so `::error` exists exactly when the CLI exits
+  1 (matrix keeps its warn-only default — warnings only, exit 0);
+  annotations never change the exit code. Title carries fork
+  status/severity (matrix: variant verdict), message carries step,
+  tool/model label, differing paths, verdict (matrix: first fork,
+  drift steps, tokens). Identical diff / all-identical matrix
+  prints one `::notice` clean signal. Capped at 20 annotations by
+  default (`GITHUB_ANNOTATION_CAP`; first fork and gated entries
+  kept first), overflow summarized in one extra annotation by
+  severity/verdict, never silently dropped. No `file=`/`line=`
+  (cassette steps are not source lines). All cassette/caller
+  strings are workflow-command escaped (`%`→`%25`, CR→`%0D`,
+  LF→`%0A`; properties also `:`→`%3A`, `,`→`%2C`; other controls
+  neutralized), with crafted newline-injection regression tests.
+  `--github` conflicts with `--json`/`--md`/`--first-divergence`
+  (diff) and `--json` (matrix) as a usage error; `--html`/`--junit`
+  files still write alongside. Follows GitHub's documented
+  workflow-command syntax; not yet rendered inside a real GitHub
+  Actions run. 160 tests.
 - JUnit XML reporter: `forkpoint diff <a> <b> --junit <out.xml>`
   (library: `diffJunit(diffReport(...), { failOn, suiteName,
   baselineLabel, candidateLabel })`) for GitLab/Jenkins test-report

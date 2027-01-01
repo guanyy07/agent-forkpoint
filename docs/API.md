@@ -73,6 +73,21 @@ listed here is internal and may change in any release.
   exactly when the CLI gate exits 1; `errors`/`skipped` are 0, `time`
   is 0, counts are derived from the emitted nodes, XML-1.0-illegal
   characters become U+FFFD, and no request/response bodies appear.
+- `diffGithubAnnotations(report, opts?)` (additive in 0.5.0) — GitHub
+  Actions workflow-command annotations (`::error` / `::warning` /
+  `::notice`, one per drifted entry) projecting the frozen
+  `diffReport` shape. `DiffGithubOptions`: `failOn` (default
+  `"fatal"`, same semantics as CLI `--fail-on`), `baselineLabel`,
+  `candidateLabel`, `maxAnnotations` (default
+  `GITHUB_ANNOTATION_CAP` = 20; first fork and gated entries kept
+  first, overflow summarized in one extra annotation, never dropped
+  silently). Contract: `::error` exists exactly when the CLI gate
+  exits 1 under the same `failOn`, below-gate drift is `::warning`,
+  identical is a single `::notice`, no `file=`/`line=` properties
+  (cassette steps are not source lines), no request/response bodies,
+  and every cassette/caller string is workflow-command escaped
+  (`%`/CR/LF, plus `:`/`,` in properties) so crafted text cannot
+  forge a command.
 - `diffReport(diff, a, b)` — JSON-serializable verdict + inspections +
   entries (no request/response bodies). **Shape frozen**: top-level
   keys are exactly `verdict / firstFork / summary / tokenDeltaPct /
@@ -104,6 +119,17 @@ listed here is internal and may change in any release.
   request/response bodies appear. Not yet exercised inside a real
   GitLab/Jenkins instance (validated against a strict XML parser
   and the documented JUnit shape only).
+- `matrixGithubAnnotations(rows, opts?)` (additive in 0.5.0) — GitHub
+  Actions annotations for matrix rows, same dialect as
+  `diffGithubAnnotations`: one annotation per drifted variant.
+  `MatrixGithubOptions`: `failOn` (default `"never"` — the matrix
+  warn-only default), `baselineLabel`, `candidateLabels`,
+  `maxAnnotations`. Contract: `::error` exactly when
+  `matrix --fail-on <same>` exits 1 (never by default), drifted
+  variants below the gate are `::warning`, all-identical/empty is a
+  single `::notice`, overflow summarized, same escaping. Neither
+  annotation reporter has been rendered inside a real GitHub Actions
+  run yet (documented workflow-command syntax + tests only).
 - `FlightRecorder#wrapTool(name, fn, opts?)` / `#wrapLlm(fn, opts?)`
   adapters for non-MCP tools / plain LLM functions; same fail-closed
   replay semantics as `tool()` / `llm()`.
@@ -119,6 +145,10 @@ listed here is internal and may change in any release.
   `diff --junit out.xml` (atomic write, refuses to overwrite an input
   trace or share the `--html` path; alone it suppresses the Markdown
   stdout like `--html` does),
+  `diff --github` / `matrix --github` (GitHub Actions annotations on
+  stdout; `--github` + `--json`/`--md`/`--first-divergence` is a
+  usage error, `--html`/`--junit` files write alongside; exit code
+  is still the `--fail-on` gate),
   `inspect --json`, `matrix --html out.html` / `matrix --junit out.xml`
   (both refuse to overwrite any input trace or share one output path;
   duplicate labels rejected; `--junit` alone suppresses the Markdown

@@ -90,6 +90,7 @@ npx forkpoint fork traces/baseline.jsonl traces/candidate.jsonl   # first diverg
 npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --md --fail-on fatal
 npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --html report.html
 npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --junit junit.xml   # GitLab/Jenkins test report
+npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --github   # GitHub Actions ::error/::warning annotations
 npx forkpoint inspect traces/baseline.jsonl
 npx forkpoint verify traces/baseline.jsonl     # pre-commit secret scan
 npx forkpoint accept traces/candidate.jsonl traces/baseline.jsonl
@@ -101,8 +102,9 @@ promote a cassette with un-redacted secrets (`--allow-secrets` waives it
 for private baselines).
 `diff`/`inspect` also take `--json`; `diff --write-tools tool1,tool2`
 declares write tools whose names match no built-in write hint;
-`matrix --html out.html` renders the variant table as a report and
-`matrix --junit out.xml` emits it as JUnit XML (see below).
+`matrix --html out.html` renders the variant table as a report,
+`matrix --junit out.xml` emits it as JUnit XML, and
+`diff`/`matrix --github` print GitHub Actions annotations (see below).
 
 ## Real demo output
 
@@ -157,6 +159,50 @@ mobile-readable, print-friendly, and fully readable with JavaScript
 disabled (filters are progressive enhancement). Cassette-controlled
 text is HTML-escaped, details are re-redacted before display, and a
 CSP meta (`default-src 'none'`) forbids loading anything external.
+
+## GitHub Actions annotations
+
+`forkpoint diff a.jsonl b.jsonl --github` (library:
+`diffGithubAnnotations(diffReport(diff, a, b), { failOn })`) prints
+[workflow-command annotations](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands)
+instead of the Markdown diff: one annotation per drifted step, title
+carrying the fork status and severity (`forkpoint first fork:
+arg-drift [fatal]`), message carrying the step number, tool/model
+label, differing paths and verdict. Gate semantics mirror the exit
+code exactly, as with `--junit`: drift at/above `--fail-on` is
+`::error`, drift below the gate is `::warning`, so `::error` lines
+exist exactly when the command exits 1 — the annotations never
+change the exit code themselves. An identical trajectory prints a
+single `::notice` clean signal. Annotations are capped (20 by
+default; the first fork and gated entries are kept first) and any
+overflow is summarized in one extra annotation by severity, never
+silently dropped. No `file=`/`line=` is emitted — cassette steps are
+not source lines, and an invented location would mislead.
+Cassette-controlled strings are workflow-command escaped (`%`,
+CR/LF, and `:`/`,` in properties), so a crafted tool name cannot
+forge a second command in the log. `--github` is a stdout format:
+combining it with `--json`, `--md` or `--first-divergence` is a
+usage error (exit 2), while `--html`/`--junit` files can be written
+alongside it.
+
+`forkpoint matrix baseline.jsonl label=candidate.jsonl... --github`
+(library: `matrixGithubAnnotations(matrixReport(...), { failOn })`)
+annotates one line per drifted variant (first fork, drift steps,
+tokens/Δ tokens), with the same gate semantics and the warn-only
+default intact: a plain `matrix --github` prints `::warning`s and
+exits 0 even when variants drifted; `--fail-on warn|fatal` turns
+gated variants into `::error`s exactly when the command exits 1.
+All-identical (or empty) matrices print a single `::notice`.
+
+```yaml
+- run: npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --github --fail-on fatal
+```
+
+Honest boundary: the annotation syntax follows GitHub's documented
+workflow-command format and is covered by unit/CLI tests (including
+crafted newline-injection inputs), but `--github` output has not
+yet been rendered inside a real GitHub Actions run — if the checks
+UI shows something different, that is a bug report we want.
 
 ## JUnit XML for GitLab / Jenkins
 
@@ -214,9 +260,11 @@ post {
 Everything the CLI does is importable (see [docs/API.md](docs/API.md)
 for stability): `diffTraces` / `diffMarkdown` / `diffHtml` /
 `diffReport` (JSON report) / `diffJunit` (JUnit XML projection of the
-report), `inspectTrace` (aggregate stats),
+report) / `diffGithubAnnotations` (GitHub Actions workflow-command
+annotations), `inspectTrace` (aggregate stats),
 `verifyTrace` / `verifyTraceText` (secret-shape + secret-key scan),
-`matrixReport` / `matrixMarkdown` / `matrixHtml` / `matrixJunit`,
+`matrixReport` / `matrixMarkdown` / `matrixHtml` / `matrixJunit` /
+`matrixGithubAnnotations`,
 plus adapters
 `recorder.wrapTool(name, fn)` / `recorder.wrapLlm(fn)` for non-MCP
 tools and experimental `interceptors: [{ onEvent }]` observers

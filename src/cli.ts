@@ -5,6 +5,7 @@ import { diffHtml, diffJunit, diffMarkdown, diffReport, diffTraces, firstDiverge
 import { inspectTrace, verifyTraceText } from "./inspect.js";
 import { atomicWriteFile, migrateTrace, readTrace, serializeTrace } from "./store.js";
 import { matrixHtml, matrixJunit, matrixMarkdown, matrixReport } from "./matrix.js";
+import { diffGithubAnnotations, matrixGithubAnnotations } from "./github.js";
 import { traceToOtlp } from "./otel.js";
 
 /** Kept in sync with package.json by test/cli-interface.test.ts (the
@@ -19,11 +20,15 @@ Usage:
                                                 First divergence only, one screen:
                                                 where it forked, what kind of
                                                 change, shared prefix, cascade
-  forkpoint diff <baseline.jsonl> <candidate.jsonl> [--md] [--json] [--html <out.html>]
-                 [--junit <out.xml>] [--first-divergence]
+  forkpoint diff <baseline.jsonl> <candidate.jsonl> [--md] [--json] [--github]
+                 [--html <out.html>] [--junit <out.xml>] [--first-divergence]
                  [--fail-on fatal|warn|never]
                  [--write-tools tool1,tool2]   Full trajectory diff
                                                 (--first-divergence = fork;
+                                                --github prints GitHub Actions
+                                                ::error/::warning annotations,
+                                                ::error = drift at/above
+                                                --fail-on, same gate as exit 1;
                                                 --junit writes JUnit XML for
                                                 GitLab/Jenkins test reports,
                                                 failures = drift at/above
@@ -33,9 +38,12 @@ Usage:
   forkpoint accept <candidate.jsonl> <baseline.jsonl> [--allow-secrets]
                                                 Promote candidate to baseline (refuses un-redacted secrets)
   forkpoint migrate <trace.jsonl> [out.jsonl]   Upgrade a v1 cassette to schema v2 (default: in place)
-  forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--html <out.html>]
-                 [--junit <out.xml>] [--fail-on never|warn|fatal]
+  forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--github]
+                 [--html <out.html>] [--junit <out.xml>] [--fail-on never|warn|fatal]
                                                 Multi-variant verdict table (warn-only unless --fail-on;
+                                                --github prints GitHub Actions annotations, one per
+                                                drifted variant, ::error = variants at/above
+                                                --fail-on — so none by default;
                                                 --junit writes JUnit XML, one testcase per variant,
                                                 failures = variants at/above --fail-on, same gate
                                                 as exit 1 — so none by default)
@@ -56,13 +64,13 @@ function fail(msg: string): never {
 }
 
 const ALLOWED_FLAGS: Record<string, { bool: string[]; value: string[] }> = {
-  diff: { bool: ["--md", "--json", "--first-divergence", "--first-fork"], value: ["--html", "--junit", "--fail-on", "--write-tools"] },
+  diff: { bool: ["--md", "--json", "--github", "--first-divergence", "--first-fork"], value: ["--html", "--junit", "--fail-on", "--write-tools"] },
   fork: { bool: ["--json"], value: ["--fail-on", "--write-tools"] },
   inspect: { bool: ["--json"], value: [] },
   verify: { bool: [], value: [] },
   accept: { bool: ["--allow-secrets"], value: [] },
   migrate: { bool: [], value: [] },
-  matrix: { bool: ["--json"], value: ["--fail-on", "--html", "--junit"] },
+  matrix: { bool: ["--json", "--github"], value: ["--fail-on", "--html", "--junit"] },
   "export-otel": { bool: [], value: ["--service", "--out"] },
 };
 
@@ -154,8 +162,11 @@ function main(argv: string[]): void {
     if (cmd === "diff" || cmd === "fork") {
       arity(2, `forkpoint ${cmd} <baseline.jsonl> <candidate.jsonl>`);
       if (flags.has("--json") && flags.has("--md")) fail("--json and --md are mutually exclusive");
+      if (flags.has("--github") && flags.has("--json")) fail("--github and --json are mutually exclusive (both write stdout; pick one)");
+      if (flags.has("--github") && flags.has("--md")) fail("--github and --md are mutually exclusive (both write stdout; pick one)");
       const firstOnly = cmd === "fork" || flags.has("--first-divergence") || flags.has("--first-fork");
       if (firstOnly && flags.has("--md")) fail("--first-divergence and --md are mutually exclusive (drop --md, or use plain diff)");
+      if (firstOnly && flags.has("--github")) fail("--first-divergence and --github are mutually exclusive (drop --first-divergence, or use plain diff --github)");
       const [aPath, bPath] = positional as [string, string];
       const failOn = failOnChecked("fatal");
       const a = readTrace(aPath), b = readTrace(bPath);
@@ -178,7 +189,11 @@ function main(argv: string[]): void {
       if (junitOut) atomicWriteFile(junitOut, diffJunit(diffReport(diff, a, b), {
         failOn: failOn as "fatal" | "warn" | "never", baselineLabel: aPath, candidateLabel: bPath,
       }));
-      if (flags.has("--json") && firstOnly)
+      if (flags.has("--github"))
+        process.stdout.write(diffGithubAnnotations(diffReport(diff, a, b), {
+          failOn: failOn as "fatal" | "warn" | "never", baselineLabel: aPath, candidateLabel: bPath,
+        }));
+      else if (flags.has("--json") && firstOnly)
         console.log(JSON.stringify({
           verdict: diff.verdict, summary: diff.summary,
           firstDivergence: firstDivergence(diff, a, b),
@@ -250,6 +265,7 @@ function main(argv: string[]): void {
         ? `${path} is already schema v2; wrote ${target}`
         : `migrated ${path} schema v1 -> v2${out ? ` (${out})` : ""}; seq semantics annotated as completion order`);
     } else if (cmd === "matrix") {
+      if (flags.has("--github") && flags.has("--json")) fail("--github and --json are mutually exclusive (both write stdout; pick one)");
       const [basePath, ...specs] = positional;
       if (!basePath || specs.length === 0) {
         fail("usage: forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>...");
@@ -294,6 +310,12 @@ function main(argv: string[]): void {
         console.error(`JUnit report written to ${matrixJunitOut}`);
       }
       if (flags.has("--json")) console.log(JSON.stringify(rows, null, 2));
+      else if (flags.has("--github"))
+        process.stdout.write(matrixGithubAnnotations(rows, {
+          failOn: failOn as "fatal" | "warn" | "never",
+          baselineLabel: basePath,
+          candidateLabels: Object.fromEntries(candidates.map((c) => [c.label, c.path])),
+        }));
       else if (!matrixHtmlOut && !matrixJunitOut) process.stdout.write(matrixMarkdown(rows, basePath));
       const bad = failOn === "warn" ? rows.some((r) => r.verdict !== "identical")
         : failOn === "fatal" ? rows.some((r) => r.verdict === "fatal-drift")

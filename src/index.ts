@@ -8,6 +8,8 @@ export { readTrace, writeTrace, parseTrace, serializeTrace, migrateTrace, TraceW
 export type { ParseTraceOptions } from "./store.js";
 export { matrixReport, matrixMarkdown, matrixHtml, matrixJunit } from "./matrix.js";
 export type { MatrixCandidate, MatrixRow, MatrixJunitOptions } from "./matrix.js";
+export { diffGithubAnnotations, matrixGithubAnnotations, GITHUB_ANNOTATION_CAP } from "./github.js";
+export type { DiffGithubOptions, MatrixGithubOptions } from "./github.js";
 export { captureGitFingerprint } from "./git.js";
 export type { GitFingerprint } from "./git.js";
 export { canonical, fingerprint, redactValue, stripNoise, prepare, aggregateSSE, scanSecrets, scanSecretKeys } from "./normalize.js";

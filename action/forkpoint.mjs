@@ -798,7 +798,7 @@ function diffJunit(report, opts = {}) {
     throw new Error(`diffJunit: failOn must be fatal|warn|never, got "${String(failOn)}"`);
   }
   const gated = (e) => e.status !== "same" && (failOn === "warn" || failOn === "fatal" && e.severity === "fatal");
-  const pathsText = (e) => {
+  const pathsText2 = (e) => {
     const paths = e.differingPaths ?? [];
     const shown = paths.slice(0, 50).map((p) => truncateCodePoints(xmlChars(p), 200));
     return shown.join(", ") + (paths.length > 50 ? `, \u2026 and ${paths.length - 50} more` : "");
@@ -806,7 +806,7 @@ function diffJunit(report, opts = {}) {
   const detail = (e, step) => [
     `step ${step}: ${e.label} \u2014 ${e.status} [${e.severity}]` + (step === report.firstFork ? " (first fork)" : e.downstream ? " (downstream of first fork)" : ""),
     `baseline step: ${e.aIndex ?? "\u2014"} \xB7 candidate step: ${e.bIndex ?? "\u2014"}`,
-    ...(e.differingPaths?.length ?? 0) > 0 ? [`differs at: ${pathsText(e)}`] : [],
+    ...(e.differingPaths?.length ?? 0) > 0 ? [`differs at: ${pathsText2(e)}`] : [],
     `verdict: ${report.verdict} \xB7 fail-on: ${failOn}`,
     ...step === report.firstFork ? ["Fix the first fork first; downstream drift is likely cascade."] : e.downstream ? ["Downstream of the first fork \u2014 likely cascade; fix the fork first."] : []
   ];
@@ -819,7 +819,7 @@ function diffJunit(report, opts = {}) {
     if (e.status === "same") return base;
     if (gated(e)) {
       return { ...base, failure: {
-        message: `step ${step}: ${e.label} ${e.status} [${e.severity}]` + (step === report.firstFork ? " (first fork)" : "") + ((e.differingPaths?.length ?? 0) > 0 ? ` differs at ${pathsText(e)}` : ""),
+        message: `step ${step}: ${e.label} ${e.status} [${e.severity}]` + (step === report.firstFork ? " (first fork)" : "") + ((e.differingPaths?.length ?? 0) > 0 ? ` differs at ${pathsText2(e)}` : ""),
         type: e.status,
         body: detail(e, step).join("\n")
       } };
@@ -1231,6 +1231,140 @@ ${detail(r).join("\n")}` : `Drift below the fail-on gate (fail-on=${failOn}): re
   return lines.join("\n") + "\n";
 }
 
+// src/github.ts
+var GITHUB_ANNOTATION_CAP = 20;
+function checkedFailOn(failOn, fallback, who) {
+  const v = failOn ?? fallback;
+  if (v !== "fatal" && v !== "warn" && v !== "never") {
+    throw new Error(`${who}: failOn must be fatal|warn|never, got "${String(v)}"`);
+  }
+  return v;
+}
+function checkedCap(max, who) {
+  const v = max ?? GITHUB_ANNOTATION_CAP;
+  if (!Number.isInteger(v) || v < 1) {
+    throw new Error(`${who}: maxAnnotations must be a positive integer, got "${String(v)}"`);
+  }
+  return v;
+}
+function truncateCodePoints2(s, cap) {
+  if (s.length <= cap) return s;
+  const pts = Array.from(s);
+  if (pts.length <= cap) return s;
+  return `${pts.slice(0, cap).join("")}\u2026 [truncated ${pts.length - cap} chars]`;
+}
+function sanitize(s) {
+  let out = "";
+  for (const ch of s) {
+    const cp = ch.codePointAt(0);
+    if (cp >= 55296 && cp <= 57343) out += "\uFFFD";
+    else if (cp < 32 && cp !== 9 && cp !== 10 && cp !== 13 || cp >= 127 && cp <= 159) out += "?";
+    else out += ch;
+  }
+  return out;
+}
+function escapeData(s) {
+  return sanitize(s).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+}
+function escapeProperty(s) {
+  return escapeData(s).replace(/:/g, "%3A").replace(/,/g, "%2C");
+}
+function annotation(level, title, message) {
+  return `::${level} title=${escapeProperty(truncateCodePoints2(title, 200))}::` + escapeData(message);
+}
+var LABEL_CAP = 200;
+var PATH_CAP = 120;
+var MAX_PATHS_SHOWN = 10;
+function pathsText(e) {
+  const paths = e.differingPaths ?? [];
+  const shown = paths.slice(0, MAX_PATHS_SHOWN).map((p) => truncateCodePoints2(p, PATH_CAP));
+  return shown.join(", ") + (paths.length > MAX_PATHS_SHOWN ? `, \u2026 and ${paths.length - MAX_PATHS_SHOWN} more` : "");
+}
+function diffGithubAnnotations(report, opts = {}) {
+  const failOn = checkedFailOn(opts.failOn, "fatal", "diffGithubAnnotations");
+  const cap = checkedCap(opts.maxAnnotations, "diffGithubAnnotations");
+  const gated = (e) => e.status !== "same" && (failOn === "warn" || failOn === "fatal" && e.severity === "fatal");
+  if (report.firstFork === null) {
+    const where = opts.baselineLabel !== void 0 || opts.candidateLabel !== void 0 ? `${truncateCodePoints2(opts.baselineLabel ?? "baseline", LABEL_CAP)} \u2192 ${truncateCodePoints2(opts.candidateLabel ?? "candidate", LABEL_CAP)}: ` : "";
+    return annotation(
+      "notice",
+      "forkpoint: identical trajectory",
+      `${where}no fork \u2014 ${report.summary.same} step(s) identical, verdict identical (fail-on: ${failOn}).`
+    ) + "\n";
+  }
+  const drifted = report.entries.map((entry, step) => ({ entry, step })).filter(({ entry }) => entry.status !== "same");
+  const rank = ({ entry, step }) => step === report.firstFork ? 0 : gated(entry) ? 1 : 2;
+  const kept = [...drifted].sort((x, y) => rank(x) - rank(y) || x.step - y.step).slice(0, cap).sort((x, y) => x.step - y.step);
+  const omitted = drifted.length - kept.length;
+  const lines = kept.map(({ entry: e, step }) => {
+    const isFork = step === report.firstFork;
+    const title = isFork ? `forkpoint first fork: ${e.status} [${e.severity}]` : `forkpoint drift: ${e.status} [${e.severity}]${e.downstream ? " (downstream)" : ""}`;
+    const parts = [
+      `step ${step}: ${truncateCodePoints2(e.label, LABEL_CAP)} \u2014 ${e.status} [${e.severity}]` + (isFork ? " (first fork)" : e.downstream ? " (downstream of first fork)" : ""),
+      ...(e.differingPaths?.length ?? 0) > 0 ? [`differs at: ${pathsText(e)}`] : [],
+      `baseline step: ${e.aIndex ?? "\u2014"} \xB7 candidate step: ${e.bIndex ?? "\u2014"}`,
+      ...isFork ? [`verdict: ${report.verdict} \xB7 fail-on: ${failOn} \xB7 first fork at step ${report.firstFork}; fix the first fork first, downstream drift is likely cascade`] : []
+    ];
+    return annotation(gated(e) ? "error" : "warning", title, parts.join("; ") + ".");
+  });
+  if (omitted > 0) {
+    const keptSteps = new Set(kept.map(({ step }) => step));
+    const rest = drifted.filter(({ step }) => !keptSteps.has(step));
+    const bySeverity = (sev) => rest.filter(({ entry }) => entry.severity === sev).length;
+    const gatedOmitted = rest.some(({ entry }) => gated(entry));
+    lines.push(annotation(
+      gatedOmitted ? "error" : "warning",
+      "forkpoint: more drift not annotated",
+      `${omitted} more drifted step(s) not annotated (cap ${cap}): ${bySeverity("fatal")} fatal \xB7 ${bySeverity("warn")} warn \xB7 ${bySeverity("info")} info; first fork at step ${report.firstFork}, verdict ${report.verdict} (fail-on: ${failOn}). Run forkpoint diff --md or --json for the full list.`
+    ));
+  }
+  return lines.join("\n") + "\n";
+}
+function matrixGithubAnnotations(rows, opts = {}) {
+  const failOn = checkedFailOn(opts.failOn, "never", "matrixGithubAnnotations");
+  const cap = checkedCap(opts.maxAnnotations, "matrixGithubAnnotations");
+  const gated = (r) => failOn === "warn" ? r.verdict !== "identical" : failOn === "fatal" ? r.verdict === "fatal-drift" : false;
+  const drifted = rows.map((row, index) => ({ row, index })).filter(({ row }) => row.verdict !== "identical");
+  if (drifted.length === 0) {
+    const where = opts.baselineLabel !== void 0 ? ` vs ${truncateCodePoints2(opts.baselineLabel, LABEL_CAP)}` : "";
+    return annotation(
+      "notice",
+      "forkpoint matrix: no drift",
+      rows.length === 0 ? `no variants to compare${where} (fail-on: ${failOn}).` : `all ${rows.length} variant(s) identical to baseline${where} (fail-on: ${failOn}).`
+    ) + "\n";
+  }
+  const kept = [...drifted].sort((x, y) => Number(gated(y.row)) - Number(gated(x.row)) || x.index - y.index).slice(0, cap).sort((x, y) => x.index - y.index);
+  const omitted = drifted.length - kept.length;
+  const lines = kept.map(({ row: r }) => {
+    const driftSteps = r.summary["arg-drift"] + r.summary["output-drift"] + r.summary.added + r.summary.removed + r.summary["order-drift"];
+    const candidate = opts.candidateLabels?.[r.label];
+    const parts = [
+      `variant ${truncateCodePoints2(r.label, LABEL_CAP)}: ${r.verdict}`,
+      ...typeof candidate === "string" ? [`candidate: ${truncateCodePoints2(candidate, LABEL_CAP)}`] : [],
+      r.firstFork === null ? "first fork: none" : `first fork: step ${r.firstFork}` + (r.firstForkLabel ? ` ${truncateCodePoints2(r.firstForkLabel, LABEL_CAP)}` : ""),
+      `drift steps: ${driftSteps} (same ${r.summary.same} \xB7 arg-drift ${r.summary["arg-drift"]} \xB7 output-drift ${r.summary["output-drift"]} \xB7 added ${r.summary.added} \xB7 removed ${r.summary.removed} \xB7 order-drift ${r.summary["order-drift"]})`,
+      `tokens: ${r.tokens} \xB7 \u0394 tokens: ` + (r.tokenDeltaPct === null || !Number.isFinite(r.tokenDeltaPct) ? "\u2014" : `${r.tokenDeltaPct >= 0 ? "+" : ""}${r.tokenDeltaPct.toFixed(1)}%`),
+      `fail-on: ${failOn}`
+    ];
+    return annotation(
+      gated(r) ? "error" : "warning",
+      `forkpoint matrix: ${r.verdict} variant`,
+      parts.join("; ") + "."
+    );
+  });
+  if (omitted > 0) {
+    const keptIdx = new Set(kept.map(({ index }) => index));
+    const rest = drifted.filter(({ index }) => !keptIdx.has(index));
+    const gatedOmitted = rest.some(({ row }) => gated(row));
+    lines.push(annotation(
+      gatedOmitted ? "error" : "warning",
+      "forkpoint matrix: more variants not annotated",
+      `${omitted} more drifted variant(s) not annotated (cap ${cap}): ${rest.filter(({ row }) => row.verdict === "fatal-drift").length} fatal-drift \xB7 ${rest.filter(({ row }) => row.verdict === "drift").length} drift (fail-on: ${failOn}). Run forkpoint matrix --json for the full table.`
+    ));
+  }
+  return lines.join("\n") + "\n";
+}
+
 // src/otel.ts
 var attrs = (entries) => entries.filter(([, v]) => v !== void 0).map(([key, v]) => ({
   key,
@@ -1360,11 +1494,15 @@ Usage:
                                                 First divergence only, one screen:
                                                 where it forked, what kind of
                                                 change, shared prefix, cascade
-  forkpoint diff <baseline.jsonl> <candidate.jsonl> [--md] [--json] [--html <out.html>]
-                 [--junit <out.xml>] [--first-divergence]
+  forkpoint diff <baseline.jsonl> <candidate.jsonl> [--md] [--json] [--github]
+                 [--html <out.html>] [--junit <out.xml>] [--first-divergence]
                  [--fail-on fatal|warn|never]
                  [--write-tools tool1,tool2]   Full trajectory diff
                                                 (--first-divergence = fork;
+                                                --github prints GitHub Actions
+                                                ::error/::warning annotations,
+                                                ::error = drift at/above
+                                                --fail-on, same gate as exit 1;
                                                 --junit writes JUnit XML for
                                                 GitLab/Jenkins test reports,
                                                 failures = drift at/above
@@ -1374,9 +1512,12 @@ Usage:
   forkpoint accept <candidate.jsonl> <baseline.jsonl> [--allow-secrets]
                                                 Promote candidate to baseline (refuses un-redacted secrets)
   forkpoint migrate <trace.jsonl> [out.jsonl]   Upgrade a v1 cassette to schema v2 (default: in place)
-  forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--html <out.html>]
-                 [--junit <out.xml>] [--fail-on never|warn|fatal]
+  forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--github]
+                 [--html <out.html>] [--junit <out.xml>] [--fail-on never|warn|fatal]
                                                 Multi-variant verdict table (warn-only unless --fail-on;
+                                                --github prints GitHub Actions annotations, one per
+                                                drifted variant, ::error = variants at/above
+                                                --fail-on \u2014 so none by default;
                                                 --junit writes JUnit XML, one testcase per variant,
                                                 failures = variants at/above --fail-on, same gate
                                                 as exit 1 \u2014 so none by default)
@@ -1395,13 +1536,13 @@ function fail(msg) {
   process.exit(2);
 }
 var ALLOWED_FLAGS = {
-  diff: { bool: ["--md", "--json", "--first-divergence", "--first-fork"], value: ["--html", "--junit", "--fail-on", "--write-tools"] },
+  diff: { bool: ["--md", "--json", "--github", "--first-divergence", "--first-fork"], value: ["--html", "--junit", "--fail-on", "--write-tools"] },
   fork: { bool: ["--json"], value: ["--fail-on", "--write-tools"] },
   inspect: { bool: ["--json"], value: [] },
   verify: { bool: [], value: [] },
   accept: { bool: ["--allow-secrets"], value: [] },
   migrate: { bool: [], value: [] },
-  matrix: { bool: ["--json"], value: ["--fail-on", "--html", "--junit"] },
+  matrix: { bool: ["--json", "--github"], value: ["--fail-on", "--html", "--junit"] },
   "export-otel": { bool: [], value: ["--service", "--out"] }
 };
 function sameFile(a, b) {
@@ -1500,8 +1641,11 @@ function main(argv) {
     if (cmd === "diff" || cmd === "fork") {
       arity(2, `forkpoint ${cmd} <baseline.jsonl> <candidate.jsonl>`);
       if (flags.has("--json") && flags.has("--md")) fail("--json and --md are mutually exclusive");
+      if (flags.has("--github") && flags.has("--json")) fail("--github and --json are mutually exclusive (both write stdout; pick one)");
+      if (flags.has("--github") && flags.has("--md")) fail("--github and --md are mutually exclusive (both write stdout; pick one)");
       const firstOnly = cmd === "fork" || flags.has("--first-divergence") || flags.has("--first-fork");
       if (firstOnly && flags.has("--md")) fail("--first-divergence and --md are mutually exclusive (drop --md, or use plain diff)");
+      if (firstOnly && flags.has("--github")) fail("--first-divergence and --github are mutually exclusive (drop --first-divergence, or use plain diff --github)");
       const [aPath, bPath] = positional;
       const failOn = failOnChecked("fatal");
       const a = readTrace(aPath), b = readTrace(bPath);
@@ -1528,7 +1672,13 @@ function main(argv) {
         baselineLabel: aPath,
         candidateLabel: bPath
       }));
-      if (flags.has("--json") && firstOnly)
+      if (flags.has("--github"))
+        process.stdout.write(diffGithubAnnotations(diffReport(diff, a, b), {
+          failOn,
+          baselineLabel: aPath,
+          candidateLabel: bPath
+        }));
+      else if (flags.has("--json") && firstOnly)
         console.log(JSON.stringify({
           verdict: diff.verdict,
           summary: diff.summary,
@@ -1598,6 +1748,7 @@ function main(argv) {
       atomicWriteFile(target, serializeTrace(migrateTrace(trace)));
       console.log(trace.header.schemaVersion === 2 ? `${path} is already schema v2; wrote ${target}` : `migrated ${path} schema v1 -> v2${out ? ` (${out})` : ""}; seq semantics annotated as completion order`);
     } else if (cmd === "matrix") {
+      if (flags.has("--github") && flags.has("--json")) fail("--github and --json are mutually exclusive (both write stdout; pick one)");
       const [basePath, ...specs] = positional;
       if (!basePath || specs.length === 0) {
         fail("usage: forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>...");
@@ -1638,6 +1789,12 @@ function main(argv) {
         console.error(`JUnit report written to ${matrixJunitOut}`);
       }
       if (flags.has("--json")) console.log(JSON.stringify(rows, null, 2));
+      else if (flags.has("--github"))
+        process.stdout.write(matrixGithubAnnotations(rows, {
+          failOn,
+          baselineLabel: basePath,
+          candidateLabels: Object.fromEntries(candidates.map((c) => [c.label, c.path]))
+        }));
       else if (!matrixHtmlOut && !matrixJunitOut) process.stdout.write(matrixMarkdown(rows, basePath));
       const bad = failOn === "warn" ? rows.some((r) => r.verdict !== "identical") : failOn === "fatal" ? rows.some((r) => r.verdict === "fatal-drift") : false;
       process.exit(bad ? 1 : 0);

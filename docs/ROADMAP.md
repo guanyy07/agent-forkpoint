@@ -216,6 +216,14 @@ Goal: let others extend capture without forking core.
       default intact (zero failures unless `--fail-on` opts in);
       validated against a strict XML parser, not yet inside a real
       GitLab/Jenkins instance.
+- [x] GitHub Actions annotations (`diff --github` /
+      `matrix --github`, `diffGithubAnnotations` /
+      `matrixGithubAnnotations` over the frozen diffReport / matrix
+      rows; `::error` == exit-1 gate, below-gate `::warning`, clean
+      run `::notice`, capped with overflow summary, workflow-command
+      escaping against newline injection) done 2027-01-01, matrix
+      warn-only default intact; documented workflow-command syntax,
+      not yet rendered inside a real GitHub Actions run.
 - [ ] Real-user evidence: ≥3 external repos using the Action, issues
       triaged, at least one roadmap item reprioritized by user feedback.
 - Acceptance: v1.0 tag + GitHub Release + npm `latest`, owner-approved.
