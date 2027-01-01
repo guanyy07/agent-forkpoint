@@ -478,6 +478,176 @@ export function diffReport(diff: TraceDiff, a: Trace, b: Trace): DiffReport {
   };
 }
 
+export type FailOn = "fatal" | "warn" | "never";
+
+export interface DiffJunitOptions {
+  /**
+   * Gate threshold, same semantics as the CLI `--fail-on` (default
+   * "fatal"): drift at/above it becomes a JUnit `<failure>`, drift
+   * below it stays a passing testcase annotated in `<system-out>`.
+   * Failures therefore exist exactly when the CLI would exit 1.
+   */
+  failOn?: FailOn;
+  /** Testsuite name. Default "agent-forkpoint trajectory diff". */
+  suiteName?: string;
+  /** Recorded as testsuite properties (never in testcase identity). */
+  baselineLabel?: string;
+  candidateLabel?: string;
+}
+
+const XML_ATTR_CAP = 512;
+const XML_TEXT_CAP = 4096;
+
+/**
+ * XML 1.0 Char production: escaping &<>"' is not enough — a single
+ * illegal control character (or lone surrogate, or U+FFFE/U+FFFF) in a
+ * cassette-controlled tool name makes strict parsers reject the whole
+ * report. Illegal code points become U+FFFD (visible, not silent).
+ */
+function xmlChars(s: string): string {
+  let out = "";
+  for (const ch of s) {
+    const cp = ch.codePointAt(0)!;
+    out += cp === 0x9 || cp === 0xa || cp === 0xd ||
+      (cp >= 0x20 && cp <= 0xd7ff) || (cp >= 0xe000 && cp <= 0xfffd) || cp >= 0x10000
+      ? ch : "�";
+  }
+  return out;
+}
+
+/** Truncate by code points (never split a surrogate pair), before
+ * escaping (never cut an entity). The marker keeps truncation visible. */
+function truncateCodePoints(s: string, cap: number): string {
+  if (s.length <= cap) return s;
+  const pts = Array.from(s);
+  if (pts.length <= cap) return s;
+  return `${pts.slice(0, cap).join("")}… [truncated ${pts.length - cap} chars]`;
+}
+
+/** Attribute value: single-line (multi-line context belongs in the
+ * failure body), sanitized, capped, escaped. */
+function xmlAttr(s: string, cap = XML_ATTR_CAP): string {
+  return truncateCodePoints(xmlChars(s).replace(/[\r\n\t]+/g, " "), cap)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+}
+
+/** Element text: no CDATA (a literal ]]> in cassette text would break
+ * out); plain escaping handles it. CR is a character reference so it
+ * survives XML line-ending normalization. */
+function xmlText(s: string, cap = XML_TEXT_CAP): string {
+  return truncateCodePoints(xmlChars(s), cap)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/\r/g, "&#13;");
+}
+
+/**
+ * JUnit XML projection of a {@link DiffReport} — the same frozen shape
+ * behind `diff --json`, never a second verdict computation. One diff
+ * entry = one testcase whose name/classname are stable across runs
+ * (label + kind; no step numbers, timestamps or hashes, so CI history
+ * and flaky detection keep working when unrelated steps move — the
+ * step number lives in the failure message/body).
+ *
+ * Gate semantics mirror the CLI exit code exactly: drift at/above
+ * `failOn` is a `<failure>`; drift below the gate is a *passing*
+ * testcase with the detail in `<system-out>` — not `<skipped>`,
+ * because the step was compared, and skipped would claim it never ran
+ * (and pollute skipped counts some CI treats as incomplete). So
+ * `failures > 0` iff `forkpoint diff --fail-on <same>` exits 1.
+ * `errors`/`skipped` are always 0 (a produced report means the diff
+ * itself ran); `time` is 0 — cassettes carry no wall-clock diff time
+ * and a fabricated duration would be worse than none. No
+ * request/response bodies are included (the report has none).
+ */
+export function diffJunit(report: DiffReport, opts: DiffJunitOptions = {}): string {
+  const failOn = opts.failOn ?? "fatal";
+  if (failOn !== "fatal" && failOn !== "warn" && failOn !== "never") {
+    throw new Error(`diffJunit: failOn must be fatal|warn|never, got "${String(failOn)}"`);
+  }
+  const gated = (e: DiffEntry): boolean =>
+    e.status !== "same" &&
+    (failOn === "warn" || (failOn === "fatal" && e.severity === "fatal"));
+  const pathsText = (e: DiffEntry): string => {
+    const paths = e.differingPaths ?? [];
+    const shown = paths.slice(0, 50).map((p) => truncateCodePoints(xmlChars(p), 200));
+    return shown.join(", ") + (paths.length > 50 ? `, … and ${paths.length - 50} more` : "");
+  };
+  const detail = (e: DiffEntry, step: number): string[] => [
+    `step ${step}: ${e.label} — ${e.status} [${e.severity}]` +
+      (step === report.firstFork ? " (first fork)" : e.downstream ? " (downstream of first fork)" : ""),
+    `baseline step: ${e.aIndex ?? "—"} · candidate step: ${e.bIndex ?? "—"}`,
+    ...((e.differingPaths?.length ?? 0) > 0 ? [`differs at: ${pathsText(e)}`] : []),
+    `verdict: ${report.verdict} · fail-on: ${failOn}`,
+    ...(step === report.firstFork
+      ? ["Fix the first fork first; downstream drift is likely cascade."]
+      : e.downstream ? ["Downstream of the first fork — likely cascade; fix the fork first."] : []),
+  ];
+  interface JunitCase { name: string; classname: string; failure?: { message: string; type: string; body: string }; systemOut?: string }
+  const cases: JunitCase[] = report.entries.map((e, step) => {
+    const kind = e.label.split(":", 1)[0]!;
+    const base = {
+      name: e.label,
+      classname: `agent-forkpoint.${kind === "llm" || kind === "mcp" || kind === "http" ? kind : "step"}`,
+    };
+    if (e.status === "same") return base;
+    if (gated(e)) {
+      return { ...base, failure: {
+        message: `step ${step}: ${e.label} ${e.status} [${e.severity}]` +
+          (step === report.firstFork ? " (first fork)" : "") +
+          ((e.differingPaths?.length ?? 0) > 0 ? ` differs at ${pathsText(e)}` : ""),
+        type: e.status,
+        body: detail(e, step).join("\n"),
+      } };
+    }
+    return { ...base, systemOut:
+      `Drift below the fail-on gate (fail-on=${failOn}): reported, not failing.\n` +
+      detail(e, step).join("\n") };
+  });
+  if (cases.length === 0) {
+    // Both trajectories empty: one passing testcase, so CI test
+    // reporters never see a zero-test suite for a green gate.
+    cases.push({ name: "trajectory (no steps)", classname: "agent-forkpoint.trajectory",
+      systemOut: "Both trajectories are empty; nothing to compare." });
+  }
+  // Counts are derived from the final testcase nodes, never tallied
+  // separately where they could drift from the emitted XML.
+  const failures = cases.filter((c) => c.failure !== undefined).length;
+  const counts = `tests="${cases.length}" failures="${failures}" errors="0" skipped="0" time="0"`;
+  const properties: Array<[string, string]> = [
+    ["verdict", report.verdict],
+    ["fail-on", failOn],
+    ["first-fork", report.firstFork === null ? "none" : String(report.firstFork)],
+    ...(opts.baselineLabel !== undefined ? [["baseline", opts.baselineLabel] as [string, string]] : []),
+    ...(opts.candidateLabel !== undefined ? [["candidate", opts.candidateLabel] as [string, string]] : []),
+    ...(report.tokenDeltaPct !== null ? [["token-delta-pct", String(report.tokenDeltaPct)] as [string, string]] : []),
+  ];
+  const lines = [
+    `<?xml version="1.0" encoding="UTF-8"?>`,
+    `<testsuites ${counts}>`,
+    `  <testsuite name="${xmlAttr(opts.suiteName ?? "agent-forkpoint trajectory diff")}" ${counts}>`,
+    `    <properties>`,
+    ...properties.map(([k, v]) => `      <property name="${xmlAttr(k)}" value="${xmlAttr(v)}"/>`),
+    `    </properties>`,
+  ];
+  for (const c of cases) {
+    const open = `    <testcase name="${xmlAttr(c.name)}" classname="${xmlAttr(c.classname)}" time="0"`;
+    if (c.failure) {
+      lines.push(`${open}>`,
+        `      <failure message="${xmlAttr(c.failure.message)}" type="${xmlAttr(c.failure.type)}">${xmlText(c.failure.body)}</failure>`,
+        `    </testcase>`);
+    } else if (c.systemOut !== undefined) {
+      lines.push(`${open}>`,
+        `      <system-out>${xmlText(c.systemOut)}</system-out>`,
+        `    </testcase>`);
+    } else {
+      lines.push(`${open}/>`);
+    }
+  }
+  lines.push(`  </testsuite>`, `</testsuites>`);
+  return lines.join("\n") + "\n";
+}
+
 export interface DiffHtmlOptions {
   title?: string;
   baselineLabel?: string;
@@ -486,6 +656,9 @@ export interface DiffHtmlOptions {
   maxRows?: number;
   /** Default "auto" (prefers-color-scheme, toggleable in-page). */
   theme?: "auto" | "light" | "dark";
+  /** Extra write-tool names for the write-operation filter/badge,
+   * beyond the built-in name hints (same names as diffTraces). */
+  writeTools?: string[];
 }
 
 function prettyTruncated(value: unknown, cap = 2000): string {
@@ -497,9 +670,12 @@ function prettyTruncated(value: unknown, cap = 2000): string {
 
 /**
  * Single self-contained HTML report — no server, no external assets,
- * no CDN. Interactive (search / status+severity filters / hide-same /
- * collapse-downstream-cascade / theme toggle / j-k keyboard row
- * navigation) with a static inline script: every cassette-controlled
+ * no CDN. Interactive (text search over tool names + differing paths /
+ * status, severity, write-operation and fork-state filters / hide-same /
+ * collapse-downstream-cascade / jump-to-first-fork / theme toggle /
+ * j-k keyboard row navigation; fully readable with JS disabled — the
+ * filters are progressive enhancement over the static table) with a
+ * static inline script: every cassette-controlled
  * string is HTML-escaped before interpolation, request/response
  * details are re-redacted before display, and a CSP meta forbids
  * loading anything external. Works from file:// and as a CI artifact.
@@ -520,19 +696,28 @@ export function diffHtml(diff: TraceDiff, a: Trace, b: Trace, opts: DiffHtmlOpti
   const embedJson = reportJson.length <= 65536;
   const stat = (k: string, v: string | number) =>
     `<div class="stat"><span class="stat-v">${esc(String(v))}</span><span class="stat-k">${esc(k)}</span></div>`;
+  const writeSet = new Set(opts.writeTools ?? []);
+  const isWriteEvent = (ev: TraceEvent | undefined): boolean =>
+    ev !== undefined && ev.kind === "mcp" && ev.tool !== undefined &&
+    (writeSet.has(ev.tool) || WRITE_HINT.test(ev.tool));
   const rows = shown.map(([e, i]) => {
     const isFork = i === diff.firstFork;
     const ea = e.aIndex !== undefined ? a.events[e.aIndex] : undefined;
     const eb = e.bIndex !== undefined ? b.events[e.bIndex] : undefined;
+    // Either side counts: a read_file -> delete_file fork is a write
+    // step even though the (baseline) label says read_file.
+    const isWrite = isWriteEvent(ea) || isWriteEvent(eb);
+    const forkState = isFork ? "first-fork" : e.downstream ? "downstream" : e.status === "same" ? "same" : "drift";
     const detail = e.status === "same" ? "" :
       `<details><summary>request / response (redacted)</summary><div class="cols">` +
       `<div><h4>baseline</h4><pre>${esc(prettyTruncated(ea ? { request: ea.request, response: ea.response, status: ea.status } : null))}</pre></div>` +
       `<div><h4>candidate</h4><pre>${esc(prettyTruncated(eb ? { request: eb.request, response: eb.response, status: eb.status } : null))}</pre></div>` +
       `</div></details>`;
-    const search = `${e.label} ${e.status} ${e.severity} ${(e.differingPaths ?? []).join(" ")}`.toLowerCase();
+    const search = `${e.label} ${e.status} ${e.severity} ${forkState}${isWrite ? " write" : ""} ${(e.differingPaths ?? []).join(" ")}`.toLowerCase();
     return `<tr tabindex="0" id="row-${i}" class="${e.status === "same" ? "same" : e.severity}${isFork ? " fork" : ""}${e.downstream ? " downstream" : ""}"` +
-      ` data-status="${esc(e.status)}" data-severity="${esc(e.severity)}" data-search="${esc(search)}">` +
+      ` data-status="${esc(e.status)}" data-severity="${esc(e.severity)}" data-write="${isWrite}" data-fork-state="${forkState}" data-search="${esc(search)}">` +
       `<td>${i}</td><td><code>${esc(e.label)}</code>${isFork ? ' <span class="badge fork-badge">⬅ FIRST FORK</span>' : ""}` +
+      `${isWrite ? ' <span class="badge write-badge">write</span>' : ""}` +
       `${e.downstream ? ' <span class="badge">downstream</span>' : ""}${detail}</td>` +
       `<td>${esc(e.status)}</td><td><span class="sev sev-${esc(e.severity)}">${esc(e.severity)}</span></td>` +
       `<td>${esc((e.differingPaths ?? []).join(", "))}</td></tr>`;
@@ -555,13 +740,15 @@ h1{font-size:1.4rem;margin:.2rem 0}.sub{color:var(--muted)}code{color:var(--code
 .stat-v{font-size:1.15rem;font-weight:650}.stat-k{color:var(--muted);font-size:.78rem;text-transform:uppercase;letter-spacing:.04em}
 .controls{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;margin:1rem 0;position:sticky;top:0;background:var(--bg);padding:.5rem 0;z-index:2}
 .controls input[type=search]{flex:1 1 12rem;padding:.45rem .6rem;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg)}
-.controls select,.controls button{padding:.45rem .6rem;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--fg);cursor:pointer}
+.controls select,.controls button,.controls a.jump{padding:.45rem .6rem;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--fg);cursor:pointer}
+.controls a.jump{text-decoration:none;font-weight:600;color:var(--fork);border-color:var(--fork)}
 :focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 table{border-collapse:collapse;width:100%}td,th{border:1px solid var(--border);padding:.45rem .6rem;text-align:left;vertical-align:top}
 tr.fatal{background:var(--fatal-bg)}tr.warn{background:var(--warn-bg)}tr.same{opacity:.55}
 tr.fork{box-shadow:inset 4px 0 0 var(--fork);font-weight:600}
 .badge{font-size:.72rem;border:1px solid var(--border);border-radius:999px;padding:.05rem .45rem;color:var(--muted);white-space:nowrap}
 .fork-badge{color:var(--fork);border-color:var(--fork);font-weight:700}
+.write-badge{color:var(--fork);border-color:var(--fork)}
 .sev-fatal{color:var(--fork);font-weight:700}.sev-warn{color:#b07d10;font-weight:600}
 details{margin-top:.4rem}summary{cursor:pointer;color:var(--muted);font-size:.85rem}
 .cols{display:grid;grid-template-columns:1fr 1fr;gap:.8rem}.cols h4{margin:.4rem 0 .2rem;font-size:.8rem;color:var(--muted)}
@@ -582,10 +769,14 @@ pre{background:var(--card);border:1px solid var(--border);border-radius:6px;padd
 <div class="stats">
 ${stat("steps", diff.entries.length)}${stat("same", diff.summary.same)}${stat("arg-drift", diff.summary["arg-drift"])}${stat("output-drift", diff.summary["output-drift"])}${stat("added", diff.summary.added)}${stat("removed", diff.summary.removed)}${stat("order-drift", diff.summary["order-drift"])}${stat("tokens Δ", diff.tokenDeltaPct === null ? "—" : `${diff.tokenDeltaPct >= 0 ? "+" : ""}${diff.tokenDeltaPct}%`)}${stat("candidate tokens", report.candidate.tokens.total)}${stat("candidate errors", report.candidate.byStatus.error + report.candidate.byStatus.aborted)}
 </div>
+<noscript><p class="sub">Filters and search need JavaScript; the full report below is readable without it.</p></noscript>
 <div class="controls" role="search">
-<input type="search" id="q" placeholder="Filter steps…  ( / to focus )" aria-label="Filter steps">
+<input type="search" id="q" placeholder="Search tool name / differing path…  ( / to focus )" aria-label="Search steps by tool name or differing path">
 <select id="f-status" aria-label="Filter by status"><option value="">all statuses</option>${(["same","arg-drift","output-drift","added","removed","order-drift"] as const).map((s) => `<option value="${s}">${s}</option>`).join("")}</select>
 <select id="f-sev" aria-label="Filter by severity"><option value="">all severities</option><option value="fatal">fatal</option><option value="warn">warn</option><option value="info">info</option></select>
+<select id="f-write" aria-label="Filter by write operation"><option value="">write + non-write</option><option value="true">write operations only</option><option value="false">non-write only</option></select>
+<select id="f-fork" aria-label="Filter by fork state"><option value="">all fork states</option><option value="first-fork">first fork only</option><option value="downstream">downstream cascade</option><option value="drift">all drift (fork + downstream)</option><option value="same">same only</option></select>
+${diff.firstFork !== null ? `<a class="jump" id="jump-fork" href="#row-${diff.firstFork}">⬅ jump to first fork (step ${diff.firstFork})</a>` : ""}
 <label><input type="checkbox" id="hide-same"> hide same</label>
 ${downstreamCount ? `<button type="button" id="toggle-cascade" aria-expanded="true">Collapse downstream cascade (${downstreamCount})</button>` : ""}
 <button type="button" id="expand-all">Expand all details</button>
@@ -593,11 +784,12 @@ ${downstreamCount ? `<button type="button" id="toggle-cascade" aria-expanded="tr
 <button type="button" id="theme" aria-label="Toggle color theme">◐ theme</button>
 <span class="sub" id="count" aria-live="polite"></span>
 </div>
-<p class="sub">Keyboard: <span class="kbd">/</span> search · <span class="kbd">j</span>/<span class="kbd">k</span> move between rows · <span class="kbd">Enter</span> expand row details</p>
+<p class="sub">Keyboard: <span class="kbd">/</span> search · <span class="kbd">j</span>/<span class="kbd">k</span> move between rows · <span class="kbd">Enter</span> expand row details${diff.firstFork !== null ? ` · <span class="kbd">f</span> jump to first fork` : ""}</p>
 <table><thead><tr><th>#</th><th>step</th><th>status</th><th>severity</th><th>differing paths</th></tr></thead>
 <tbody>
 ${rows}
 </tbody></table>
+<p class="sub" id="no-rows" hidden>No rows match the current filters.</p>
 ${hiddenCount > 0 ? `<p class="sub">… ${hiddenCount} more row(s) not rendered (maxRows=${maxRows}); use --json / diffReport for the full entry list.</p>` : ""}
 ${embedJson
     ? `<details id="json-report"><summary>JSON report (diffReport — same shape as <code>forkpoint diff --json</code>)</summary>` +
@@ -609,15 +801,30 @@ ${embedJson
 "use strict";
 var rows=[].slice.call(document.querySelectorAll("tbody tr"));
 var q=document.getElementById("q"),fs=document.getElementById("f-status"),fv=document.getElementById("f-sev"),
-hs=document.getElementById("hide-same"),count=document.getElementById("count"),cascade=true;
+fw=document.getElementById("f-write"),ff=document.getElementById("f-fork"),
+hs=document.getElementById("hide-same"),count=document.getElementById("count"),
+noRows=document.getElementById("no-rows"),cascade=true;
+function forkMatch(state,want){if(!want)return true;
+if(want==="drift")return state!=="same";return state===want;}
 function apply(){var needle=q.value.trim().toLowerCase(),n=0;
 rows.forEach(function(r){var show=(!needle||r.dataset.search.indexOf(needle)>=0)
 &&(!fs.value||r.dataset.status===fs.value)&&(!fv.value||r.dataset.severity===fv.value)
+&&(!fw.value||r.dataset.write===fw.value)&&forkMatch(r.dataset.forkState,ff.value)
 &&!(hs.checked&&r.dataset.status==="same")
 &&!(!cascade&&r.classList.contains("downstream"));
 r.hidden=!show;if(show)n++;});
-count.textContent=n+" / "+rows.length+" rows";}
-[q,fs,fv,hs].forEach(function(el){el.addEventListener("input",apply);el.addEventListener("change",apply);});
+count.textContent=n+" / "+rows.length+" rows";noRows.hidden=n!==0;}
+[q,fs,fv,fw,ff,hs].forEach(function(el){el.addEventListener("input",apply);el.addEventListener("change",apply);});
+var jump=document.getElementById("jump-fork");
+function goFork(){if(!jump)return;
+var row=document.querySelector(jump.getAttribute("href"));
+if(!row)return;
+// A filtered-out fork row cannot be jumped to: clear filters first.
+q.value="";fs.value="";fv.value="";fw.value="";ff.value="";hs.checked=false;cascade=true;
+var tc2=document.getElementById("toggle-cascade");
+if(tc2){tc2.setAttribute("aria-expanded","true");tc2.textContent=tc2.textContent.replace(/^Expand/,"Collapse");}
+apply();row.scrollIntoView({block:"center"});row.focus({preventScroll:true});}
+if(jump)jump.addEventListener("click",function(ev){ev.preventDefault();goFork();});
 var tc=document.getElementById("toggle-cascade");
 if(tc)tc.addEventListener("click",function(){cascade=!cascade;tc.setAttribute("aria-expanded",String(cascade));
 tc.textContent=(cascade?"Collapse":"Expand")+" downstream cascade";apply();});
@@ -640,6 +847,7 @@ document.documentElement.setAttribute("data-theme",dark?"light":"dark");});
 document.addEventListener("keydown",function(ev){
 if(ev.key==="/"&&document.activeElement!==q){ev.preventDefault();q.focus();return;}
 if(ev.target===q||ev.target.tagName==="SELECT")return;
+if(ev.key==="f"){ev.preventDefault();goFork();return;}
 var visible=rows.filter(function(r){return !r.hidden;});
 var idx=visible.indexOf(document.activeElement);
 if(ev.key==="j"||ev.key==="k"){ev.preventDefault();

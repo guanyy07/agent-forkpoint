@@ -770,6 +770,109 @@ function diffReport(diff, a, b) {
     entries: diff.entries
   };
 }
+var XML_ATTR_CAP = 512;
+var XML_TEXT_CAP = 4096;
+function xmlChars(s) {
+  let out = "";
+  for (const ch of s) {
+    const cp = ch.codePointAt(0);
+    out += cp === 9 || cp === 10 || cp === 13 || cp >= 32 && cp <= 55295 || cp >= 57344 && cp <= 65533 || cp >= 65536 ? ch : "\uFFFD";
+  }
+  return out;
+}
+function truncateCodePoints(s, cap) {
+  if (s.length <= cap) return s;
+  const pts = Array.from(s);
+  if (pts.length <= cap) return s;
+  return `${pts.slice(0, cap).join("")}\u2026 [truncated ${pts.length - cap} chars]`;
+}
+function xmlAttr(s, cap = XML_ATTR_CAP) {
+  return truncateCodePoints(xmlChars(s).replace(/[\r\n\t]+/g, " "), cap).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+}
+function xmlText(s, cap = XML_TEXT_CAP) {
+  return truncateCodePoints(xmlChars(s), cap).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\r/g, "&#13;");
+}
+function diffJunit(report, opts = {}) {
+  const failOn = opts.failOn ?? "fatal";
+  if (failOn !== "fatal" && failOn !== "warn" && failOn !== "never") {
+    throw new Error(`diffJunit: failOn must be fatal|warn|never, got "${String(failOn)}"`);
+  }
+  const gated = (e) => e.status !== "same" && (failOn === "warn" || failOn === "fatal" && e.severity === "fatal");
+  const pathsText = (e) => {
+    const paths = e.differingPaths ?? [];
+    const shown = paths.slice(0, 50).map((p) => truncateCodePoints(xmlChars(p), 200));
+    return shown.join(", ") + (paths.length > 50 ? `, \u2026 and ${paths.length - 50} more` : "");
+  };
+  const detail = (e, step) => [
+    `step ${step}: ${e.label} \u2014 ${e.status} [${e.severity}]` + (step === report.firstFork ? " (first fork)" : e.downstream ? " (downstream of first fork)" : ""),
+    `baseline step: ${e.aIndex ?? "\u2014"} \xB7 candidate step: ${e.bIndex ?? "\u2014"}`,
+    ...(e.differingPaths?.length ?? 0) > 0 ? [`differs at: ${pathsText(e)}`] : [],
+    `verdict: ${report.verdict} \xB7 fail-on: ${failOn}`,
+    ...step === report.firstFork ? ["Fix the first fork first; downstream drift is likely cascade."] : e.downstream ? ["Downstream of the first fork \u2014 likely cascade; fix the fork first."] : []
+  ];
+  const cases = report.entries.map((e, step) => {
+    const kind = e.label.split(":", 1)[0];
+    const base = {
+      name: e.label,
+      classname: `agent-forkpoint.${kind === "llm" || kind === "mcp" || kind === "http" ? kind : "step"}`
+    };
+    if (e.status === "same") return base;
+    if (gated(e)) {
+      return { ...base, failure: {
+        message: `step ${step}: ${e.label} ${e.status} [${e.severity}]` + (step === report.firstFork ? " (first fork)" : "") + ((e.differingPaths?.length ?? 0) > 0 ? ` differs at ${pathsText(e)}` : ""),
+        type: e.status,
+        body: detail(e, step).join("\n")
+      } };
+    }
+    return { ...base, systemOut: `Drift below the fail-on gate (fail-on=${failOn}): reported, not failing.
+` + detail(e, step).join("\n") };
+  });
+  if (cases.length === 0) {
+    cases.push({
+      name: "trajectory (no steps)",
+      classname: "agent-forkpoint.trajectory",
+      systemOut: "Both trajectories are empty; nothing to compare."
+    });
+  }
+  const failures = cases.filter((c) => c.failure !== void 0).length;
+  const counts = `tests="${cases.length}" failures="${failures}" errors="0" skipped="0" time="0"`;
+  const properties = [
+    ["verdict", report.verdict],
+    ["fail-on", failOn],
+    ["first-fork", report.firstFork === null ? "none" : String(report.firstFork)],
+    ...opts.baselineLabel !== void 0 ? [["baseline", opts.baselineLabel]] : [],
+    ...opts.candidateLabel !== void 0 ? [["candidate", opts.candidateLabel]] : [],
+    ...report.tokenDeltaPct !== null ? [["token-delta-pct", String(report.tokenDeltaPct)]] : []
+  ];
+  const lines = [
+    `<?xml version="1.0" encoding="UTF-8"?>`,
+    `<testsuites ${counts}>`,
+    `  <testsuite name="${xmlAttr(opts.suiteName ?? "agent-forkpoint trajectory diff")}" ${counts}>`,
+    `    <properties>`,
+    ...properties.map(([k, v]) => `      <property name="${xmlAttr(k)}" value="${xmlAttr(v)}"/>`),
+    `    </properties>`
+  ];
+  for (const c of cases) {
+    const open = `    <testcase name="${xmlAttr(c.name)}" classname="${xmlAttr(c.classname)}" time="0"`;
+    if (c.failure) {
+      lines.push(
+        `${open}>`,
+        `      <failure message="${xmlAttr(c.failure.message)}" type="${xmlAttr(c.failure.type)}">${xmlText(c.failure.body)}</failure>`,
+        `    </testcase>`
+      );
+    } else if (c.systemOut !== void 0) {
+      lines.push(
+        `${open}>`,
+        `      <system-out>${xmlText(c.systemOut)}</system-out>`,
+        `    </testcase>`
+      );
+    } else {
+      lines.push(`${open}/>`);
+    }
+  }
+  lines.push(`  </testsuite>`, `</testsuites>`);
+  return lines.join("\n") + "\n";
+}
 function prettyTruncated(value, cap = 2e3) {
   let text;
   try {
@@ -792,13 +895,17 @@ function diffHtml(diff, a, b, opts = {}) {
   const reportJson = JSON.stringify(report, null, 2);
   const embedJson = reportJson.length <= 65536;
   const stat = (k, v) => `<div class="stat"><span class="stat-v">${esc(String(v))}</span><span class="stat-k">${esc(k)}</span></div>`;
+  const writeSet = new Set(opts.writeTools ?? []);
+  const isWriteEvent = (ev) => ev !== void 0 && ev.kind === "mcp" && ev.tool !== void 0 && (writeSet.has(ev.tool) || WRITE_HINT.test(ev.tool));
   const rows = shown.map(([e, i]) => {
     const isFork = i === diff.firstFork;
     const ea = e.aIndex !== void 0 ? a.events[e.aIndex] : void 0;
     const eb = e.bIndex !== void 0 ? b.events[e.bIndex] : void 0;
+    const isWrite = isWriteEvent(ea) || isWriteEvent(eb);
+    const forkState = isFork ? "first-fork" : e.downstream ? "downstream" : e.status === "same" ? "same" : "drift";
     const detail = e.status === "same" ? "" : `<details><summary>request / response (redacted)</summary><div class="cols"><div><h4>baseline</h4><pre>${esc(prettyTruncated(ea ? { request: ea.request, response: ea.response, status: ea.status } : null))}</pre></div><div><h4>candidate</h4><pre>${esc(prettyTruncated(eb ? { request: eb.request, response: eb.response, status: eb.status } : null))}</pre></div></div></details>`;
-    const search = `${e.label} ${e.status} ${e.severity} ${(e.differingPaths ?? []).join(" ")}`.toLowerCase();
-    return `<tr tabindex="0" id="row-${i}" class="${e.status === "same" ? "same" : e.severity}${isFork ? " fork" : ""}${e.downstream ? " downstream" : ""}" data-status="${esc(e.status)}" data-severity="${esc(e.severity)}" data-search="${esc(search)}"><td>${i}</td><td><code>${esc(e.label)}</code>${isFork ? ' <span class="badge fork-badge">\u2B05 FIRST FORK</span>' : ""}${e.downstream ? ' <span class="badge">downstream</span>' : ""}${detail}</td><td>${esc(e.status)}</td><td><span class="sev sev-${esc(e.severity)}">${esc(e.severity)}</span></td><td>${esc((e.differingPaths ?? []).join(", "))}</td></tr>`;
+    const search = `${e.label} ${e.status} ${e.severity} ${forkState}${isWrite ? " write" : ""} ${(e.differingPaths ?? []).join(" ")}`.toLowerCase();
+    return `<tr tabindex="0" id="row-${i}" class="${e.status === "same" ? "same" : e.severity}${isFork ? " fork" : ""}${e.downstream ? " downstream" : ""}" data-status="${esc(e.status)}" data-severity="${esc(e.severity)}" data-write="${isWrite}" data-fork-state="${forkState}" data-search="${esc(search)}"><td>${i}</td><td><code>${esc(e.label)}</code>${isFork ? ' <span class="badge fork-badge">\u2B05 FIRST FORK</span>' : ""}${isWrite ? ' <span class="badge write-badge">write</span>' : ""}${e.downstream ? ' <span class="badge">downstream</span>' : ""}${detail}</td><td>${esc(e.status)}</td><td><span class="sev sev-${esc(e.severity)}">${esc(e.severity)}</span></td><td>${esc((e.differingPaths ?? []).join(", "))}</td></tr>`;
   }).join("\n");
   const forkEntry = diff.firstFork !== null ? diff.entries[diff.firstFork] : null;
   return `<!doctype html>
@@ -818,13 +925,15 @@ h1{font-size:1.4rem;margin:.2rem 0}.sub{color:var(--muted)}code{color:var(--code
 .stat-v{font-size:1.15rem;font-weight:650}.stat-k{color:var(--muted);font-size:.78rem;text-transform:uppercase;letter-spacing:.04em}
 .controls{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;margin:1rem 0;position:sticky;top:0;background:var(--bg);padding:.5rem 0;z-index:2}
 .controls input[type=search]{flex:1 1 12rem;padding:.45rem .6rem;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg)}
-.controls select,.controls button{padding:.45rem .6rem;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--fg);cursor:pointer}
+.controls select,.controls button,.controls a.jump{padding:.45rem .6rem;border:1px solid var(--border);border-radius:6px;background:var(--card);color:var(--fg);cursor:pointer}
+.controls a.jump{text-decoration:none;font-weight:600;color:var(--fork);border-color:var(--fork)}
 :focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 table{border-collapse:collapse;width:100%}td,th{border:1px solid var(--border);padding:.45rem .6rem;text-align:left;vertical-align:top}
 tr.fatal{background:var(--fatal-bg)}tr.warn{background:var(--warn-bg)}tr.same{opacity:.55}
 tr.fork{box-shadow:inset 4px 0 0 var(--fork);font-weight:600}
 .badge{font-size:.72rem;border:1px solid var(--border);border-radius:999px;padding:.05rem .45rem;color:var(--muted);white-space:nowrap}
 .fork-badge{color:var(--fork);border-color:var(--fork);font-weight:700}
+.write-badge{color:var(--fork);border-color:var(--fork)}
 .sev-fatal{color:var(--fork);font-weight:700}.sev-warn{color:#b07d10;font-weight:600}
 details{margin-top:.4rem}summary{cursor:pointer;color:var(--muted);font-size:.85rem}
 .cols{display:grid;grid-template-columns:1fr 1fr;gap:.8rem}.cols h4{margin:.4rem 0 .2rem;font-size:.8rem;color:var(--muted)}
@@ -840,10 +949,14 @@ pre{background:var(--card);border:1px solid var(--border);border-radius:6px;padd
 <div class="stats">
 ${stat("steps", diff.entries.length)}${stat("same", diff.summary.same)}${stat("arg-drift", diff.summary["arg-drift"])}${stat("output-drift", diff.summary["output-drift"])}${stat("added", diff.summary.added)}${stat("removed", diff.summary.removed)}${stat("order-drift", diff.summary["order-drift"])}${stat("tokens \u0394", diff.tokenDeltaPct === null ? "\u2014" : `${diff.tokenDeltaPct >= 0 ? "+" : ""}${diff.tokenDeltaPct}%`)}${stat("candidate tokens", report.candidate.tokens.total)}${stat("candidate errors", report.candidate.byStatus.error + report.candidate.byStatus.aborted)}
 </div>
+<noscript><p class="sub">Filters and search need JavaScript; the full report below is readable without it.</p></noscript>
 <div class="controls" role="search">
-<input type="search" id="q" placeholder="Filter steps\u2026  ( / to focus )" aria-label="Filter steps">
+<input type="search" id="q" placeholder="Search tool name / differing path\u2026  ( / to focus )" aria-label="Search steps by tool name or differing path">
 <select id="f-status" aria-label="Filter by status"><option value="">all statuses</option>${["same", "arg-drift", "output-drift", "added", "removed", "order-drift"].map((s) => `<option value="${s}">${s}</option>`).join("")}</select>
 <select id="f-sev" aria-label="Filter by severity"><option value="">all severities</option><option value="fatal">fatal</option><option value="warn">warn</option><option value="info">info</option></select>
+<select id="f-write" aria-label="Filter by write operation"><option value="">write + non-write</option><option value="true">write operations only</option><option value="false">non-write only</option></select>
+<select id="f-fork" aria-label="Filter by fork state"><option value="">all fork states</option><option value="first-fork">first fork only</option><option value="downstream">downstream cascade</option><option value="drift">all drift (fork + downstream)</option><option value="same">same only</option></select>
+${diff.firstFork !== null ? `<a class="jump" id="jump-fork" href="#row-${diff.firstFork}">\u2B05 jump to first fork (step ${diff.firstFork})</a>` : ""}
 <label><input type="checkbox" id="hide-same"> hide same</label>
 ${downstreamCount ? `<button type="button" id="toggle-cascade" aria-expanded="true">Collapse downstream cascade (${downstreamCount})</button>` : ""}
 <button type="button" id="expand-all">Expand all details</button>
@@ -851,11 +964,12 @@ ${downstreamCount ? `<button type="button" id="toggle-cascade" aria-expanded="tr
 <button type="button" id="theme" aria-label="Toggle color theme">\u25D0 theme</button>
 <span class="sub" id="count" aria-live="polite"></span>
 </div>
-<p class="sub">Keyboard: <span class="kbd">/</span> search \xB7 <span class="kbd">j</span>/<span class="kbd">k</span> move between rows \xB7 <span class="kbd">Enter</span> expand row details</p>
+<p class="sub">Keyboard: <span class="kbd">/</span> search \xB7 <span class="kbd">j</span>/<span class="kbd">k</span> move between rows \xB7 <span class="kbd">Enter</span> expand row details${diff.firstFork !== null ? ` \xB7 <span class="kbd">f</span> jump to first fork` : ""}</p>
 <table><thead><tr><th>#</th><th>step</th><th>status</th><th>severity</th><th>differing paths</th></tr></thead>
 <tbody>
 ${rows}
 </tbody></table>
+<p class="sub" id="no-rows" hidden>No rows match the current filters.</p>
 ${hiddenCount > 0 ? `<p class="sub">\u2026 ${hiddenCount} more row(s) not rendered (maxRows=${maxRows}); use --json / diffReport for the full entry list.</p>` : ""}
 ${embedJson ? `<details id="json-report"><summary>JSON report (diffReport \u2014 same shape as <code>forkpoint diff --json</code>)</summary><p><button type="button" id="copy-json">Copy JSON</button> <span class="sub" id="copy-status" aria-live="polite"></span></p><pre id="json-report-body">${esc(reportJson)}</pre></details>` : `<p class="sub">JSON report omitted from this page (${reportJson.length} chars); use <code>forkpoint diff --json</code>.</p>`}
 <script>
@@ -863,15 +977,30 @@ ${embedJson ? `<details id="json-report"><summary>JSON report (diffReport \u2014
 "use strict";
 var rows=[].slice.call(document.querySelectorAll("tbody tr"));
 var q=document.getElementById("q"),fs=document.getElementById("f-status"),fv=document.getElementById("f-sev"),
-hs=document.getElementById("hide-same"),count=document.getElementById("count"),cascade=true;
+fw=document.getElementById("f-write"),ff=document.getElementById("f-fork"),
+hs=document.getElementById("hide-same"),count=document.getElementById("count"),
+noRows=document.getElementById("no-rows"),cascade=true;
+function forkMatch(state,want){if(!want)return true;
+if(want==="drift")return state!=="same";return state===want;}
 function apply(){var needle=q.value.trim().toLowerCase(),n=0;
 rows.forEach(function(r){var show=(!needle||r.dataset.search.indexOf(needle)>=0)
 &&(!fs.value||r.dataset.status===fs.value)&&(!fv.value||r.dataset.severity===fv.value)
+&&(!fw.value||r.dataset.write===fw.value)&&forkMatch(r.dataset.forkState,ff.value)
 &&!(hs.checked&&r.dataset.status==="same")
 &&!(!cascade&&r.classList.contains("downstream"));
 r.hidden=!show;if(show)n++;});
-count.textContent=n+" / "+rows.length+" rows";}
-[q,fs,fv,hs].forEach(function(el){el.addEventListener("input",apply);el.addEventListener("change",apply);});
+count.textContent=n+" / "+rows.length+" rows";noRows.hidden=n!==0;}
+[q,fs,fv,fw,ff,hs].forEach(function(el){el.addEventListener("input",apply);el.addEventListener("change",apply);});
+var jump=document.getElementById("jump-fork");
+function goFork(){if(!jump)return;
+var row=document.querySelector(jump.getAttribute("href"));
+if(!row)return;
+// A filtered-out fork row cannot be jumped to: clear filters first.
+q.value="";fs.value="";fv.value="";fw.value="";ff.value="";hs.checked=false;cascade=true;
+var tc2=document.getElementById("toggle-cascade");
+if(tc2){tc2.setAttribute("aria-expanded","true");tc2.textContent=tc2.textContent.replace(/^Expand/,"Collapse");}
+apply();row.scrollIntoView({block:"center"});row.focus({preventScroll:true});}
+if(jump)jump.addEventListener("click",function(ev){ev.preventDefault();goFork();});
 var tc=document.getElementById("toggle-cascade");
 if(tc)tc.addEventListener("click",function(){cascade=!cascade;tc.setAttribute("aria-expanded",String(cascade));
 tc.textContent=(cascade?"Collapse":"Expand")+" downstream cascade";apply();});
@@ -894,6 +1023,7 @@ document.documentElement.setAttribute("data-theme",dark?"light":"dark");});
 document.addEventListener("keydown",function(ev){
 if(ev.key==="/"&&document.activeElement!==q){ev.preventDefault();q.focus();return;}
 if(ev.target===q||ev.target.tagName==="SELECT")return;
+if(ev.key==="f"){ev.preventDefault();goFork();return;}
 var visible=rows.filter(function(r){return !r.hidden;});
 var idx=visible.indexOf(document.activeElement);
 if(ev.key==="j"||ev.key==="k"){ev.preventDefault();
@@ -1158,9 +1288,14 @@ Usage:
                                                 where it forked, what kind of
                                                 change, shared prefix, cascade
   forkpoint diff <baseline.jsonl> <candidate.jsonl> [--md] [--json] [--html <out.html>]
-                 [--first-divergence] [--fail-on fatal|warn|never]
+                 [--junit <out.xml>] [--first-divergence]
+                 [--fail-on fatal|warn|never]
                  [--write-tools tool1,tool2]   Full trajectory diff
-                                                (--first-divergence = fork)
+                                                (--first-divergence = fork;
+                                                --junit writes JUnit XML for
+                                                GitLab/Jenkins test reports,
+                                                failures = drift at/above
+                                                --fail-on, same gate as exit 1)
   forkpoint inspect <trace.jsonl> [--json]
   forkpoint verify <trace.jsonl>          Scan for un-redacted secrets (pre-commit)
   forkpoint accept <candidate.jsonl> <baseline.jsonl> [--allow-secrets]
@@ -1183,7 +1318,7 @@ function fail(msg) {
   process.exit(2);
 }
 var ALLOWED_FLAGS = {
-  diff: { bool: ["--md", "--json", "--first-divergence", "--first-fork"], value: ["--html", "--fail-on", "--write-tools"] },
+  diff: { bool: ["--md", "--json", "--first-divergence", "--first-fork"], value: ["--html", "--junit", "--fail-on", "--write-tools"] },
   fork: { bool: ["--json"], value: ["--fail-on", "--write-tools"] },
   inspect: { bool: ["--json"], value: [] },
   verify: { bool: [], value: [] },
@@ -1299,7 +1434,23 @@ function main(argv) {
       if (htmlOut && (sameFile(htmlOut, aPath) || sameFile(htmlOut, bPath))) {
         fail("--html output must not overwrite an input trace");
       }
-      if (htmlOut) atomicWriteFile(htmlOut, diffHtml(diff, a, b, { baselineLabel: aPath, candidateLabel: bPath }));
+      const junitOut = flag("--junit");
+      if (junitOut && (sameFile(junitOut, aPath) || sameFile(junitOut, bPath))) {
+        fail("--junit output must not overwrite an input trace");
+      }
+      if (htmlOut && junitOut && sameFile(htmlOut, junitOut)) {
+        fail("--html and --junit outputs must be different files");
+      }
+      if (htmlOut) atomicWriteFile(htmlOut, diffHtml(diff, a, b, {
+        baselineLabel: aPath,
+        candidateLabel: bPath,
+        ...wt ? { writeTools: wt } : {}
+      }));
+      if (junitOut) atomicWriteFile(junitOut, diffJunit(diffReport(diff, a, b), {
+        failOn,
+        baselineLabel: aPath,
+        candidateLabel: bPath
+      }));
       if (flags.has("--json") && firstOnly)
         console.log(JSON.stringify({
           verdict: diff.verdict,
@@ -1308,8 +1459,9 @@ function main(argv) {
         }, null, 2));
       else if (flags.has("--json")) console.log(JSON.stringify(diffReport(diff, a, b), null, 2));
       else if (firstOnly) process.stdout.write(formatFirstDivergence(diff, a, b, aPath, bPath));
-      else if (flags.has("--md") || !htmlOut) process.stdout.write(diffMarkdown(diff, aPath, bPath));
+      else if (flags.has("--md") || !htmlOut && !junitOut) process.stdout.write(diffMarkdown(diff, aPath, bPath));
       if (htmlOut) console.error(`HTML report written to ${htmlOut}`);
+      if (junitOut) console.error(`JUnit report written to ${junitOut}`);
       const bad = failOn === "never" ? false : failOn === "warn" ? diff.verdict !== "identical" : diff.verdict === "fatal-drift";
       process.exit(bad ? 1 : 0);
     } else if (cmd === "inspect") {

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
-import { diffHtml, diffMarkdown, diffReport, diffTraces, firstDivergence, formatFirstDivergence } from "./diff.js";
+import { diffHtml, diffJunit, diffMarkdown, diffReport, diffTraces, firstDivergence, formatFirstDivergence } from "./diff.js";
 import { inspectTrace, verifyTraceText } from "./inspect.js";
 import { atomicWriteFile, migrateTrace, readTrace, serializeTrace } from "./store.js";
 import { matrixHtml, matrixMarkdown, matrixReport } from "./matrix.js";
@@ -20,9 +20,14 @@ Usage:
                                                 where it forked, what kind of
                                                 change, shared prefix, cascade
   forkpoint diff <baseline.jsonl> <candidate.jsonl> [--md] [--json] [--html <out.html>]
-                 [--first-divergence] [--fail-on fatal|warn|never]
+                 [--junit <out.xml>] [--first-divergence]
+                 [--fail-on fatal|warn|never]
                  [--write-tools tool1,tool2]   Full trajectory diff
-                                                (--first-divergence = fork)
+                                                (--first-divergence = fork;
+                                                --junit writes JUnit XML for
+                                                GitLab/Jenkins test reports,
+                                                failures = drift at/above
+                                                --fail-on, same gate as exit 1)
   forkpoint inspect <trace.jsonl> [--json]
   forkpoint verify <trace.jsonl>          Scan for un-redacted secrets (pre-commit)
   forkpoint accept <candidate.jsonl> <baseline.jsonl> [--allow-secrets]
@@ -47,7 +52,7 @@ function fail(msg: string): never {
 }
 
 const ALLOWED_FLAGS: Record<string, { bool: string[]; value: string[] }> = {
-  diff: { bool: ["--md", "--json", "--first-divergence", "--first-fork"], value: ["--html", "--fail-on", "--write-tools"] },
+  diff: { bool: ["--md", "--json", "--first-divergence", "--first-fork"], value: ["--html", "--junit", "--fail-on", "--write-tools"] },
   fork: { bool: ["--json"], value: ["--fail-on", "--write-tools"] },
   inspect: { bool: ["--json"], value: [] },
   verify: { bool: [], value: [] },
@@ -156,7 +161,19 @@ function main(argv: string[]): void {
       if (htmlOut && (sameFile(htmlOut, aPath) || sameFile(htmlOut, bPath))) {
         fail("--html output must not overwrite an input trace");
       }
-      if (htmlOut) atomicWriteFile(htmlOut, diffHtml(diff, a, b, { baselineLabel: aPath, candidateLabel: bPath }));
+      const junitOut = flag("--junit");
+      if (junitOut && (sameFile(junitOut, aPath) || sameFile(junitOut, bPath))) {
+        fail("--junit output must not overwrite an input trace");
+      }
+      if (htmlOut && junitOut && sameFile(htmlOut, junitOut)) {
+        fail("--html and --junit outputs must be different files");
+      }
+      if (htmlOut) atomicWriteFile(htmlOut, diffHtml(diff, a, b, {
+        baselineLabel: aPath, candidateLabel: bPath, ...(wt ? { writeTools: wt } : {}),
+      }));
+      if (junitOut) atomicWriteFile(junitOut, diffJunit(diffReport(diff, a, b), {
+        failOn: failOn as "fatal" | "warn" | "never", baselineLabel: aPath, candidateLabel: bPath,
+      }));
       if (flags.has("--json") && firstOnly)
         console.log(JSON.stringify({
           verdict: diff.verdict, summary: diff.summary,
@@ -164,8 +181,9 @@ function main(argv: string[]): void {
         }, null, 2));
       else if (flags.has("--json")) console.log(JSON.stringify(diffReport(diff, a, b), null, 2));
       else if (firstOnly) process.stdout.write(formatFirstDivergence(diff, a, b, aPath, bPath));
-      else if (flags.has("--md") || !htmlOut) process.stdout.write(diffMarkdown(diff, aPath, bPath));
+      else if (flags.has("--md") || (!htmlOut && !junitOut)) process.stdout.write(diffMarkdown(diff, aPath, bPath));
       if (htmlOut) console.error(`HTML report written to ${htmlOut}`);
+      if (junitOut) console.error(`JUnit report written to ${junitOut}`);
       const bad = failOn === "never" ? false
         : failOn === "warn" ? diff.verdict !== "identical"
         : diff.verdict === "fatal-drift";

@@ -52,7 +52,7 @@ const check = `
 import assert from "node:assert/strict";
 import * as fp from "agent-forkpoint";
 const expected = ["FlightRecorder","ReplayMissError","wrapFetch","wrapMcpClient",
-  "diffTraces","diffMarkdown","diffHtml","diffReport","inspectTrace","verifyTrace",
+  "diffTraces","diffMarkdown","diffHtml","diffReport","diffJunit","inspectTrace","verifyTrace",
   "verifyTraceText","readTrace","writeTrace","parseTrace","serializeTrace",
   "migrateTrace","TraceWriter","matrixReport","matrixMarkdown","matrixHtml",
   "captureGitFingerprint","canonical","fingerprint","redactValue","stripNoise",
