@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>agent-forkpoint — Pin the tools. Catch the exact turn your agent changed its mind.</title>
-<meta name="description" content="Record every LLM + MCP call, replay with frozen tools, and gate CI on trajectory drift at the first fork point — not a wall of downstream cascade.">
+<meta name="description" content="Record every LLM + MCP call, replay with frozen tools, and gate CI on trajectory drift at the first fork point — not a wall of downstream cascade. Quickstart, CI gate, recipes, migration, FAQ and an honest comparison.">
 <meta property="og:title" content="agent-forkpoint"><meta property="og:description" content="Pin the tools. Catch the exact turn your agent changed its mind.">
 <meta property="og:image" content="https://guanyy07.github.io/agent-forkpoint/assets/hero.png">
 <meta name="twitter:card" content="summary_large_image">
@@ -10,8 +10,8 @@
 :root{--bg:#080b14;--panel:#0d1220;--panel2:#111827;--text:#f1f5f9;--muted:#94a3b8;--line:#1e293b;--accent:#22d3ee;--accent2:#818cf8}
 *{box-sizing:border-box}body{margin:0;background:radial-gradient(900px 500px at 85% -10%,color-mix(in srgb,var(--accent) 22%,transparent),transparent),var(--bg);color:var(--text);font:16px/1.65 ui-sans-system,system-ui,-apple-system,"Segoe UI",sans-serif}
 a{color:var(--accent)} .wrap{max-width:1080px;margin:0 auto;padding:0 24px}
-nav{display:flex;justify-content:space-between;align-items:center;padding:22px 0}.logo{font-weight:800;letter-spacing:.02em}.logo i{color:var(--accent);font-style:normal}
-nav .links a{color:var(--muted);text-decoration:none;margin-left:22px}nav .links a:hover{color:var(--text)}
+nav{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;padding:22px 0}.logo{font-weight:800;letter-spacing:.02em}.logo i{color:var(--accent);font-style:normal}
+nav .links{display:flex;flex-wrap:wrap;gap:6px 0}nav .links a{color:var(--muted);text-decoration:none;margin-left:18px}nav .links a:hover{color:var(--text)}
 .hero{padding:64px 0 40px}.eyebrow{color:var(--accent);font-weight:700;letter-spacing:.18em;font-size:12px;text-transform:uppercase}
 h1{font-size:clamp(42px,7vw,76px);line-height:1.02;margin:14px 0 18px;letter-spacing:-.03em}
 .tag{font-size:clamp(20px,3vw,28px);color:#e2e8f0;margin:0 0 12px}.sub{color:var(--muted);font-size:18px;max-width:760px}
@@ -21,13 +21,26 @@ h1{font-size:clamp(42px,7vw,76px);line-height:1.02;margin:14px 0 18px;letter-spa
 .install button{margin-left:auto;background:var(--panel2);color:var(--muted);border:1px solid var(--line);border-radius:8px;padding:6px 12px;cursor:pointer}
 .shot{width:100%;border:1px solid var(--line);border-radius:18px;margin:36px 0 8px;box-shadow:0 30px 80px #0009}
 .caption{color:var(--muted);font-size:14px;text-align:center}
-section{padding:44px 0}h2{font-size:32px;letter-spacing:-.02em;margin:0 0 24px}
+section{padding:44px 0;scroll-margin-top:16px}h2{font-size:32px;letter-spacing:-.02em;margin:0 0 24px}
+h3.subhead{font-size:20px;margin:32px 0 10px}
+section p{color:#cbd5e1;max-width:820px}section li{color:#cbd5e1}
+code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em;background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:1px 6px}
+pre{background:#0a0f1e;border:1px solid var(--line);border-radius:12px;padding:18px;overflow-x:auto;line-height:1.55}
+pre code{background:none;border:0;padding:0;font-size:14px;color:#e2e8f0}
+.tablewrap{overflow-x:auto;border:1px solid var(--line);border-radius:14px;margin:18px 0}
+table{border-collapse:collapse;width:100%;min-width:640px;background:var(--panel)}
+th,td{text-align:left;vertical-align:top;padding:12px 16px;border-bottom:1px solid var(--line);color:#cbd5e1}
+th{color:var(--text);background:var(--panel2)}tr:last-child td{border-bottom:0}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:16px}
 .card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:16px;padding:22px}
 .card h3{margin:0 0 8px;font-size:18px}.card p{margin:0;color:var(--muted)}
 .card .n{color:var(--accent);font-family:ui-monospace,monospace;font-weight:700}
+.callout{border:1px solid color-mix(in srgb,var(--accent) 45%,var(--line));background:color-mix(in srgb,var(--accent) 8%,var(--panel));border-radius:16px;padding:20px 24px;margin:20px 0}
+.callout p{margin:6px 0}
 .limits{border:1px solid color-mix(in srgb,var(--accent) 45%,var(--line));background:color-mix(in srgb,var(--accent) 8%,var(--panel));border-radius:16px;padding:24px}
-.limits p{color:#cbd5e1;margin:6px 0 0}
+.limits p,.limits li{color:#cbd5e1}.limits ul{margin:10px 0 0;padding-left:22px}
+details{border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:14px 18px;margin:10px 0}
+summary{cursor:pointer;font-weight:700;color:var(--text)}details p{margin:10px 0 4px}
 footer{border-top:1px solid var(--line);padding:36px 0 56px;color:var(--muted)}
 .siblings{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}.siblings a{border:1px solid var(--line);border-radius:999px;padding:6px 14px;text-decoration:none;color:var(--muted)}
 .siblings a:hover{color:var(--text);border-color:var(--accent)}
@@ -35,22 +48,178 @@ footer{border-top:1px solid var(--line);padding:36px 0 56px;color:var(--muted)}
 </style></head>
 <body><div class="wrap">
 <nav><div class="logo">guanyy07<i>/</i>agent-forkpoint</div><div class="links">
-<a href="#features">Features</a><a href="#demo">Demo</a><a href="https://github.com/guanyy07/agent-forkpoint">GitHub</a></div></nav>
+<a href="#quickstart">Quickstart</a><a href="#ci">CI gate</a><a href="#recipes">Recipes</a><a href="#migration">Migration</a><a href="#faq">FAQ</a><a href="#comparison">Comparison</a><a href="#limits">Limits</a><a href="https://github.com/guanyy07/agent-forkpoint">GitHub</a></div></nav>
 <header class="hero">
 <div class="eyebrow">Open source · MIT · Zero runtime dependencies</div>
 <h1>agent-forkpoint</h1><p class="tag">Pin the tools. Catch the exact turn your agent changed its mind.</p><p class="sub">Record every LLM + MCP call, replay with frozen tools, and gate CI on trajectory drift at the first fork point — not a wall of downstream cascade.</p>
-<div class="cta"><a class="btn primary" href="https://github.com/guanyy07/agent-forkpoint">View on GitHub</a><a class="btn ghost" href="https://www.npmjs.com/package/agent-forkpoint">npm</a>
-<a class="btn ghost" href="https://github.com/guanyy07/agent-forkpoint#readme">Documentation</a></div>
+<div class="cta"><a class="btn primary" href="#quickstart">Quickstart</a><a class="btn ghost" href="https://github.com/guanyy07/agent-forkpoint">View on GitHub</a><a class="btn ghost" href="https://www.npmjs.com/package/agent-forkpoint">npm</a>
+<a class="btn ghost" href="https://github.com/guanyy07/agent-forkpoint/blob/main/docs/API.md">API reference</a></div>
 <div class="install"><code id="install-cmd">npm install agent-forkpoint</code>
 <button onclick="navigator.clipboard.writeText(document.getElementById('install-cmd').textContent).then(()=>this.textContent='copied ✓')">copy</button></div>
 <img class="shot" src="assets/hero.png" alt="agent-forkpoint hero">
 </header>
+
 <section id="demo"><h2>See it run</h2>
 <img class="shot" src="assets/demo.gif" alt="agent-forkpoint demo animation">
 <p class="caption">Real demo output (npm run demo), rendered as an animated terminal. No mock data.</p>
 <img class="shot" src="assets/demo.png" alt="agent-forkpoint demo screenshot"></section>
+
 <section id="features"><h2>Why it exists</h2><div class="grid"><div class="card"><div class="n">01</div><h3>First-fork diff</h3><p>One screen: shared prefix, the exact step that diverged, attribution, downstream cascade folded away.</p></div><div class="card"><div class="n">02</div><h3>Frozen-tools replay</h3><p>LLM live, tools frozen from the cassette. Replay misses fail closed — the live call never executes.</p></div><div class="card"><div class="n">03</div><h3>Strict replay for CI</h3><p>Zero-cost, zero-network deterministic gate for prompt and model changes, with a GitHub Action.</p></div><div class="card"><div class="n">04</div><h3>Secrets stay out</h3><p>Stable redaction placeholders, pre-commit secret scan, self-contained HTML trajectory reports.</p></div></div></section>
-<section><div class="limits"><h2 style="margin:0">Honest limits</h2><p>Node/TypeScript only, no dashboard, no LLM judge. It answers one question well: where did the trajectory first diverge?</p></div></section>
-<footer>Built in the open by <a href="https://github.com/guanyy07">guanyy07</a> · MIT licensed · Node ≥ 20
+
+<section id="quickstart"><h2>Quickstart</h2>
+<p>Three steps: record a baseline cassette once with everything live, re-run your agent with the tools frozen to that history, then diff the two trajectories. This is the same example as the <a href="https://github.com/guanyy07/agent-forkpoint#quickstart">README</a>.</p>
+<pre><code>import { FlightRecorder, wrapFetch, wrapMcpClient, writeTrace, readTrace } from "agent-forkpoint";
+
+// 1. Record once, live.
+const rec = new FlightRecorder({ mode: "record", writeTools: ["write_file"] });
+const fetch = wrapFetch(rec, globalThis.fetch);          // OpenAI-compatible / Anthropic endpoints
+const mcp = wrapMcpClient(rec, myMcpClient);             // callTool frozen, listTools recorded + schema-hashed
+await runMyAgent({ fetch, mcp });
+writeTrace("traces/baseline.jsonl", rec.trace());
+
+// 2. In CI: frozen tools, live LLM. Drifted tool calls fail closed.
+const ci = new FlightRecorder({ mode: "frozen-tools", baseline: readTrace("traces/baseline.jsonl") });
+await runMyAgent({ fetch: wrapFetch(ci, globalThis.fetch), mcp: wrapMcpClient(ci, myMcpClient) });
+writeTrace("traces/candidate.jsonl", ci.trace());</code></pre>
+<p>Then ask where the trajectory first forked:</p>
+<pre><code>npx forkpoint fork traces/baseline.jsonl traces/candidate.jsonl   # first divergence, one screen
+npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --md --fail-on fatal
+npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --html report.html
+npx forkpoint inspect traces/baseline.jsonl
+npx forkpoint verify traces/baseline.jsonl     # pre-commit secret scan
+npx forkpoint accept traces/candidate.jsonl traces/baseline.jsonl</code></pre>
+<p>Exit codes: <code>0</code> identical/ok · <code>1</code> drift at/above <code>--fail-on</code> (or secrets found by <code>verify</code>/<code>accept</code>) · <code>2</code> usage/IO error. <code>accept</code> refuses to promote a cassette with un-redacted secrets (<code>--allow-secrets</code> waives it for private baselines).</p>
+
+<h3 class="subhead">The four modes — and which one is the gate</h3>
+<div class="tablewrap"><table>
+<tr><th>Mode</th><th>LLM</th><th>MCP tools</th><th>Use for</th></tr>
+<tr><td><code>record</code></td><td>live</td><td>live</td><td>capturing a baseline cassette</td></tr>
+<tr><td><code>frozen-tools</code></td><td><strong>live</strong></td><td>frozen</td><td>prompt/model regression in CI</td></tr>
+<tr><td><code>strict-replay</code></td><td>frozen</td><td>frozen</td><td>zero-cost glue-code tests</td></tr>
+<tr><td><code>mock-llm</code></td><td>frozen</td><td>live</td><td>MCP server regression (use with care)</td></tr>
+</table></div>
+<div class="callout">
+<p><strong>Gate semantics, plainly:</strong> <code>strict-replay</code> is the deterministic PR gate — everything frozen, zero network, zero model nondeterminism, so a red run means your code changed the trajectory. <code>frozen-tools</code> is a <em>sampling</em> check for prompt/model changes: the LLM is live and can fork on its own, so treat its reds as “look here”, not proof of regression. Do not sell a frozen-tools red as a zero-noise gate.</p>
+<p>In <code>strict-replay</code>, <code>listTools</code> is served from the recorded schema set in the cassette header — the live MCP server is never touched — and unrecorded MCP reads refuse rather than going live. After a replay run, call <code>recorder.assertExhausted()</code> to fail the gate if the agent stopped early and never consumed part of the baseline.</p>
+</div>
+<p>A replay miss never falls through to a live call — least of all a write tool. Misses report the closest recorded candidates and the fields that differ. Matching is by canonical request fingerprint plus exact occurrence, so polling the same tool (<code>pending → done</code>) replays correctly. Full surface and stability guarantees: <a href="https://github.com/guanyy07/agent-forkpoint/blob/main/docs/API.md">docs/API.md</a>.</p>
+</section>
+
+<section id="ci"><h2>CI gate</h2>
+<p>The GitHub Action diffs two cassettes, always writes the diff to the step summary, posts or updates one sticky PR comment, and fails the job on drift at or above your chosen severity.</p>
+<pre><code>permissions:
+  contents: read
+  pull-requests: write   # only needed for the sticky comment
+steps:
+  - uses: actions/checkout@v4
+  - uses: guanyy07/agent-forkpoint@v1   # pending first release
+    with:
+      baseline: traces/baseline.jsonl
+      candidate: traces/candidate.jsonl
+      fail-on: fatal        # fatal | warn | never</code></pre>
+<div class="tablewrap"><table>
+<tr><th>Input</th><th>Required</th><th>Default</th><th>Meaning</th></tr>
+<tr><td><code>baseline</code></td><td>yes</td><td>—</td><td>Path to the baseline cassette (<code>.jsonl</code>)</td></tr>
+<tr><td><code>candidate</code></td><td>yes</td><td>—</td><td>Path to the candidate cassette (<code>.jsonl</code>)</td></tr>
+<tr><td><code>fail-on</code></td><td>no</td><td><code>fatal</code></td><td>Severity that fails the job: <code>fatal</code> | <code>warn</code> | <code>never</code></td></tr>
+<tr><td><code>comment</code></td><td>no</td><td><code>true</code></td><td>Post/update the sticky PR comment (<code>true</code>|<code>false</code>)</td></tr>
+<tr><td><code>token</code></td><td>no</td><td><code>github.token</code></td><td>Token for the PR comment; needs <code>pull-requests: write</code></td></tr>
+</table></div>
+<p>The Action also exposes a <code>verdict</code> output: <code>identical-or-below-threshold</code> or <code>drift-at-or-above-threshold</code> (empty on a usage/IO error, which fails the job distinctly from drift).</p>
+<h3 class="subhead">What <code>fail-on</code> actually means</h3>
+<ul>
+<li><code>fatal</code> (default): the job fails only on <code>fatal-drift</code> — for example a write-tool call whose arguments drifted, or a write-tool replay miss. Warn-level drift is reported but does not block.</li>
+<li><code>warn</code>: any verdict other than <code>identical</code> fails the job.</li>
+<li><code>never</code>: report-only; drift never fails the job (usage/IO errors still do — a typo must never silently weaken a gate).</li>
+</ul>
+<p>The same semantics apply to the CLI: <code>forkpoint diff … --fail-on fatal|warn|never</code> exits <code>1</code> at/above the threshold, <code>0</code> below it, <code>2</code> on usage/IO error. Unknown flags and bad <code>--fail-on</code> values are usage errors, never ignored.</p>
+<p>Fork PRs get a read-only token, so commenting is skipped with a warning and the diff still lands in the step summary — the Action never uses <code>pull_request_target</code>. And remember the distinction from the quickstart: gate merges on <code>strict-replay</code> for determinism; treat <code>frozen-tools</code> runs as sampling checks.</p>
+</section>
+
+<section id="recipes"><h2>Recipes</h2>
+<p>Summaries below; full text with caveats in <a href="https://github.com/guanyy07/agent-forkpoint/blob/main/docs/RECIPES.md">docs/RECIPES.md</a>.</p>
+<h3 class="subhead">Trajectory bisect over prompt/config history</h3>
+<p>There is no <code>forkpoint bisect</code> subsystem — by design. Finding the first fork inside one trace is one diff; finding <em>which commit</em> forked the trajectory is what <code>git bisect</code> already does. Record a baseline at a known-good commit, write a check script that records a candidate with frozen tools and diffs it, then:</p>
+<pre><code>git bisect start HEAD HEAD~20        # bad .. good
+git bisect run ./check.sh            # exit 0 = intact, 1 = forked, 125 = cannot test
+git bisect reset</code></pre>
+<p>Caveat: frozen-tools is a sampling check — a live model can fork on its own, so a single red step is evidence, not proof. Re-run the culprit commit's check a few times before blaming it. If your agent is deterministic enough for <code>strict-replay</code>, bisect glue-code changes at zero model cost instead.</p>
+<h3 class="subhead">Multi-variant matrix</h3>
+<p>Record one candidate per model/prompt variant (frozen tools), then compare them all against the baseline:</p>
+<pre><code>forkpoint matrix traces/baseline.jsonl \
+  gpt-x=traces/gpt-x.jsonl claude-y=traces/claude-y.jsonl ds-z=traces/ds-z.jsonl</code></pre>
+<p>Output is a Markdown verdict table (first fork, drift steps, tokens, Δ tokens), <code>--json</code> for dashboards, or <code>--html out.html</code> for a report. <strong>Warn-only by default</strong> — the exit code stays <code>0</code> unless you pass <code>--fail-on warn|fatal</code>. Matrix reds are sampling signals; the deterministic gate remains strict-replay / <code>diff</code>.</p>
+<h3 class="subhead">Workspace fingerprint in the header</h3>
+<pre><code>import { FlightRecorder, captureGitFingerprint } from "agent-forkpoint";
+
+const recorder = new FlightRecorder({
+  mode: "frozen-tools",
+  baseline,
+  ...captureGitFingerprint(), // { gitSha, dirtyTreeHash } or undefined
+});</code></pre>
+<p>Two traces with different <code>dirtyTreeHash</code> values were recorded against different workspace states — check that before blaming the model.</p>
+</section>
+
+<section id="migration"><h2>Migration: cassette v1 → v2</h2>
+<p>Cassettes are JSONL: a header line (<code>schemaVersion</code>, <code>traceId</code>, <code>toolSchemasHash</code>, …) plus one event per line. Schema <strong>v2</strong> (current) records start order (<code>seq</code>/<code>startSeq</code>), completion order (<code>endSeq</code>), and optional call identity (<code>callId</code>/<code>parentId</code>/<code>attempt</code>/<code>parallelGroupId</code>). Schema <strong>v1</strong> cassettes (completion-order <code>seq</code>, no identity) still read and replay — readers keep both versions, writers emit v2.</p>
+<pre><code>forkpoint migrate traces/baseline.jsonl              # upgrade in place (atomic write)
+forkpoint migrate traces/baseline.jsonl traces/baseline-v2.jsonl   # or write to a new file</code></pre>
+<ul>
+<li>Migration annotates the v1 <code>seq</code> semantics as completion order; it never silently redefines them.</li>
+<li>Running it on an already-v2 cassette with no output path is a no-op that says so; with an explicit output path it always writes that file.</li>
+<li>Writes are atomic (temp file + rename), so an interrupted migration cannot leave a half-written baseline.</li>
+<li>Programmatically: <code>migrateTrace</code> from the library. See <a href="https://github.com/guanyy07/agent-forkpoint/blob/main/docs/API.md">docs/API.md</a> for the cassette stability guarantee.</li>
+</ul>
+<p>Updating a baseline to a new, intended trajectory is a different operation: review the diff, then <code>forkpoint accept traces/candidate.jsonl traces/baseline.jsonl</code> promotes the candidate (refusing un-redacted secrets unless you pass <code>--allow-secrets</code>).</p>
+</section>
+
+<section id="faq"><h2>FAQ</h2>
+<details><summary>Why not promptfoo or Langfuse?</summary>
+<p>They answer different questions. promptfoo is an eval framework: it scores outputs against assertions and judges. Langfuse is an observability platform: it shows you traces of what your agent did, typically in production. agent-forkpoint is neither — it is a CI gate that pins the tools to a recorded history and answers one narrow question: <em>at which exact turn did the trajectory first fork, and was it a write?</em> It deliberately does no scoring and keeps no dashboard, and it composes with both: eval for quality, observability for production, forkpoint for “did this change alter the tool-call path?”. See the <a href="#comparison">comparison table</a>.</p></details>
+<details><summary>Strict-replay or frozen-tools — which should gate my PRs?</summary>
+<p><code>strict-replay</code> is the deterministic PR gate: everything frozen, zero network, zero model nondeterminism. <code>frozen-tools</code> keeps the LLM live against frozen tool returns, which makes it a sampling check for prompt/model changes — a live model can fork on its own, so a red run means “look here”, not proof of regression.</p></details>
+<details><summary>What happens on a replay miss? Can replay cause real side effects?</summary>
+<p>A miss fails closed: the live call is never executed, least of all a write tool. Write-tool drift or miss is FATAL. The miss report names the closest recorded candidates and the fields that differ, so you can see what the agent tried to do instead.</p></details>
+<details><summary>Are secrets safe to commit in a cassette?</summary>
+<p>Redaction happens before storage, with stable distinguishing placeholders (<code>[REDACTED:&lt;hash8&gt;]</code>) so diffs can still tell two different tokens apart, and <code>forkpoint verify</code> scans cassettes before you commit them. But pattern-based redaction cannot catch a bare high-entropy string under an innocent key name — treat cassettes as code: review before committing, run <code>verify</code> in CI. Details and limits: <a href="https://github.com/guanyy07/agent-forkpoint/blob/main/docs/SECURITY.md">docs/SECURITY.md</a>.</p></details>
+<details><summary>Python support? A dashboard? An LLM judge?</summary>
+<p>No, no, and no — by design, at least for now. It is a Node/TypeScript library + CLI with zero runtime dependencies and local JSONL cassettes. The cassette format itself is language-neutral, so other SDKs stay possible if demand proves out. For a human-readable view there is a self-contained HTML diff report (<code>diff --html report.html</code>): one file, no external assets, works from <code>file://</code> and as a CI artifact.</p></details>
+<details><summary>My agent makes parallel tool calls. Will replay misalign?</summary>
+<p>Events carry start order and completion order separately, and replay matches exact occurrence, so shuffled completion changes nothing. The remaining gap is initiation jitter between identical concurrent calls without identity: pass the model's own tool-call id via <code>recorder.scope(turnId, fn, { parallel: true })</code> and <code>callId</code> to pin identity. See “Concurrency” in the <a href="https://github.com/guanyy07/agent-forkpoint#concurrency">README</a>.</p></details>
+<details><summary>How do I update the baseline when a change is intended?</summary>
+<p>Review the diff first — that review is the point — then <code>forkpoint accept traces/candidate.jsonl traces/baseline.jsonl</code>. It refuses to promote a cassette with un-redacted secrets (<code>--allow-secrets</code> is the explicit waiver for private baselines) and writes atomically.</p></details>
+</section>
+
+<section id="comparison"><h2>Comparison (honest version)</h2>
+<p>Positioning differences only — no star counts, no prices, no benchmark claims. Check each project's own docs for current capabilities; all three are good at the job they set out to do, and forkpoint deliberately does only one of these jobs.</p>
+<div class="tablewrap"><table>
+<tr><th></th><th>agent-forkpoint (this)</th><th>promptfoo</th><th>Langfuse</th></tr>
+<tr><td><strong>Question it answers</strong></td><td>With the tools pinned to history, at which exact turn did the trajectory first fork — and was it a write?</td><td>How good are the outputs? (evaluation against assertions/scorers, incl. LLM-as-judge style checks)</td><td>What did the agent actually do? (tracing/observability over runs)</td></tr>
+<tr><td><strong>Shape</strong></td><td>TypeScript library + CLI + GitHub Action; local JSONL cassettes in git; zero runtime dependencies</td><td>Eval framework you run test cases through</td><td>Observability platform with a dashboard over collected traces</td></tr>
+<tr><td><strong>Where it runs</strong></td><td>In CI, as a gate with exit codes (<code>strict-replay</code> deterministic; <code>frozen-tools</code> sampling)</td><td>In eval runs, typically pre-release / CI as a quality check</td><td>Alongside your running application, collecting traces</td></tr>
+<tr><td><strong>Unit of analysis</strong></td><td>The trajectory: LLM + MCP tool calls, first-fork point, downstream cascade folded away</td><td>The output: scored against expectations</td><td>The trace: spans and events across a run</td></tr>
+<tr><td><strong>Deliberately not</strong></td><td>No scoring or LLM judge, no dashboard, no hosted service, no MITM proxy</td><td>Not a frozen-tools trajectory gate</td><td>Not a deterministic replay gate</td></tr>
+</table></div>
+<p>These compose rather than compete: use an eval framework to judge quality, an observability platform to watch production, and forkpoint to gate trajectory drift in CI. For the closer neighbours — other cassette/replay tools, including where they are stronger than forkpoint — see <a href="https://github.com/guanyy07/agent-forkpoint#how-it-compares-honest-version">“How it compares” in the README</a>.</p>
+</section>
+
+<section id="limits"><div class="limits"><h2 style="margin:0">Honest limits</h2>
+<p>Node/TypeScript only, no dashboard, no LLM judge. It answers one question well: where did the trajectory first diverge? The rest, plainly:</p>
+<ul>
+<li>It does not claim absolute determinism — side effects behind tools are frozen at the I/O boundary, not snapshotted. A frozen <code>search</code> does not freeze the database behind it.</li>
+<li><code>frozen-tools</code> is a sampling check: a live model can fork on its own. Only <code>strict-replay</code> is a deterministic gate.</li>
+<li>Concurrent identical calls without <code>callId</code> match by start occurrence; initiation jitter can still swap them. Pass <code>callId</code> to pin identity.</li>
+<li><code>wrapFetch</code> covers fetch-based SDKs (OpenAI-compatible, Anthropic, Gemini); there is no MITM proxy and no per-vendor SDK patching. Non-string request bodies on LLM endpoints fail loud instead of fingerprint-colliding.</li>
+<li>Pattern-based redaction cannot catch every secret shape (e.g. a bare high-entropy string under an innocent key). <code>verify</code> is a safety net, not a proof of absence — review cassettes before committing.</li>
+<li>Streaming is pull-through recording: the cassette holds what the agent consumed, chunk boundaries included; call <code>recorder.flush()</code> before gating on <code>trace()</code>.</li>
+</ul>
+<p style="margin-top:14px">Full list in the <a href="https://github.com/guanyy07/agent-forkpoint#limitations-honest-list">README</a>; threat model in <a href="https://github.com/guanyy07/agent-forkpoint/blob/main/docs/SECURITY.md">docs/SECURITY.md</a>.</p>
+</div></section>
+
+<footer>Built in the open by <a href="https://github.com/guanyy07">guanyy07</a> · MIT licensed · Node ≥ 20 ·
+<a href="https://github.com/guanyy07/agent-forkpoint/blob/main/docs/API.md">API</a> ·
+<a href="https://github.com/guanyy07/agent-forkpoint/blob/main/docs/RECIPES.md">Recipes</a> ·
+<a href="https://github.com/guanyy07/agent-forkpoint/blob/main/docs/SECURITY.md">Security</a> ·
+<a href="https://github.com/guanyy07/agent-forkpoint/blob/main/docs/ROADMAP.md">Roadmap</a>
 <div class="siblings"><a href="https://guanyy07.github.io/oss-signal-gate/">oss-signal-gate</a><a href="https://guanyy07.github.io/drift-linter/">drift-linter</a><a href="https://guanyy07.github.io/mcp-gatepost/">mcp-gatepost</a><a href="https://guanyy07.github.io/agent-ledger/">agent-ledger</a></div></footer>
 </div></body></html>

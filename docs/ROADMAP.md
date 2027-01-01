@@ -200,8 +200,11 @@ Goal: let others extend capture without forking core.
       isolation, recording-failure distinction; `smoke:pack` clean-
       consumer tarball verification in CI; diffReport shape pinned,
       embedded copyable in diffHtml. 127 tests.
-- [ ] Docs site or single-page docs: quickstart, CI recipes, migration,
+- [x] Docs site or single-page docs: quickstart, CI recipes, migration,
       FAQ ("why not promptfoo/langfuse"), honest comparison table.
+      ✅ (2027-01-01: docs/index.html expanded from landing page to
+      single-page docs with anchored sections; static, no external
+      assets, served by GitHub Pages from docs/)
 - [ ] Real-user evidence: ≥3 external repos using the Action, issues
       triaged, at least one roadmap item reprioritized by user feedback.
 - Acceptance: v1.0 tag + GitHub Release + npm `latest`, owner-approved.

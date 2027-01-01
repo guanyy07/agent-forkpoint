@@ -5,6 +5,15 @@
 Post-0.4.0 work (Roadmap Phase 6 hardening and the inspect/verify/report
 APIs below) ships in 0.5.0; the published 0.4.0 predates it.
 
+- Docs: `docs/index.html` (GitHub Pages) expanded from a landing page
+  into single-page documentation — anchored Quickstart (record →
+  frozen-tools → fork/diff, with strict-replay vs frozen-tools gate
+  semantics stated plainly), CI gate (Action inputs and `fail-on`
+  meaning), Recipes (bisect/matrix summaries), cassette v1→v2
+  migration, FAQ (including "why not promptfoo/langfuse"), an honest
+  positioning comparison table, and expanded honest limits. Pure
+  static HTML, no external assets; README links to the new sections.
+
 - OpenTelemetry bridge: `forkpoint export-otel <trace.jsonl>
   [--service <name>] [--out <file>]` (library: `traceToOtlp`) converts
   a cassette to OTLP/JSON spans for an OTel Collector — root

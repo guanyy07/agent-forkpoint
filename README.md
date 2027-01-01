@@ -2,7 +2,7 @@
 
 <p align="center"><img src="docs/assets/hero.png" alt="agent-forkpoint" width="100%"></p>
 
-<p align="center"><a href="https://guanyy07.github.io/agent-forkpoint/"><b>Website</b></a> · <a href="docs/assets/demo.gif">Demo GIF</a> · <a href="https://www.npmjs.com/package/agent-forkpoint">npm</a></p>
+<p align="center"><a href="https://guanyy07.github.io/agent-forkpoint/"><b>Website / single-page docs</b></a> (<a href="https://guanyy07.github.io/agent-forkpoint/#quickstart">Quickstart</a> · <a href="https://guanyy07.github.io/agent-forkpoint/#ci">CI gate</a> · <a href="https://guanyy07.github.io/agent-forkpoint/#recipes">Recipes</a> · <a href="https://guanyy07.github.io/agent-forkpoint/#migration">Migration</a> · <a href="https://guanyy07.github.io/agent-forkpoint/#faq">FAQ</a> · <a href="https://guanyy07.github.io/agent-forkpoint/#comparison">Comparison</a>) · <a href="docs/assets/demo.gif">Demo GIF</a> · <a href="https://www.npmjs.com/package/agent-forkpoint">npm</a></p>
 
 <p align="center"><img src="docs/assets/demo.gif" alt="agent-forkpoint demo" width="100%"></p>
 > **Pin the tools. Catch the exact turn your agent changed its mind.**
