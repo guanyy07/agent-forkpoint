@@ -88,6 +88,27 @@ listed here is internal and may change in any release.
   and every cassette/caller string is workflow-command escaped
   (`%`/CR/LF, plus `:`/`,` in properties) so crafted text cannot
   forge a command.
+- `diffSarif(report, opts?)` (additive in 0.5.0) — SARIF 2.1.0
+  projection of the frozen `diffReport` shape for code-scanning
+  consumers (GitHub code scanning via `upload-sarif`, other SARIF
+  ingesters). `DiffSarifOptions`: `failOn` (default `"fatal"`, same
+  semantics as CLI `--fail-on`), `baselineLabel`, `candidateLabel`
+  (artifact URI for results; repo-relative displays best),
+  `toolVersion` (semver, stamped as `semanticVersion`), `category`
+  (`automationDetails.id`; one per distinct diff). Contract: one
+  result per drifted entry, `ruleId` per drift status
+  (`forkpoint/arg-drift` etc.), level `"error"` exactly when the
+  CLI gate exits 1 under the same `failOn`, below-gate drift
+  `"warning"`, identical is empty `results` (an empty upload closes
+  prior alerts under the category), results anchor to the whole
+  candidate cassette (region line 1 — cassette steps are not source
+  lines; step/label/paths ride in message + `properties`),
+  `partialFingerprints` exclude absolute step and labels so
+  unrelated insertions/renames do not reopen alerts (identical
+  drift occurrences stay distinct), no `security-severity`, no
+  request/response bodies, cassette/caller strings sanitized
+  (controls neutralized, lone surrogates U+FFFD, URI segments
+  percent-encoded).
 - `diffReport(diff, a, b)` — JSON-serializable verdict + inspections +
   entries (no request/response bodies). **Shape frozen**: top-level
   keys are exactly `verdict / firstFork / summary / tokenDeltaPct /
@@ -130,6 +151,20 @@ listed here is internal and may change in any release.
   single `::notice`, overflow summarized, same escaping. Neither
   annotation reporter has been rendered inside a real GitHub Actions
   run yet (documented workflow-command syntax + tests only).
+- `matrixSarif(rows, opts?)` (additive in 0.5.0) — SARIF 2.1.0
+  projection of `matrixReport` rows, same dialect as `diffSarif`:
+  one result per drifted variant under rule
+  `forkpoint/matrix-variant-drift`, artifact URI from
+  `candidateLabels` per variant. `MatrixSarifOptions`: `failOn`
+  (default `"never"` — the matrix warn-only default),
+  `baselineLabel`, `candidateLabels`, `toolVersion`, `category`.
+  Contract: level `"error"` exactly when `matrix --fail-on <same>`
+  exits 1 (never by default), drifted variants below the gate are
+  `"warning"`, all-identical/empty is empty `results`, variant
+  label is the fingerprint identity, first fork / drift steps /
+  tokens ride in the message and `properties`. Neither SARIF
+  reporter has been uploaded to a real GitHub code-scanning
+  instance yet (documented SARIF support subset + tests only).
 - `FlightRecorder#wrapTool(name, fn, opts?)` / `#wrapLlm(fn, opts?)`
   adapters for non-MCP tools / plain LLM functions; same fail-closed
   replay semantics as `tool()` / `llm()`.
@@ -149,8 +184,14 @@ listed here is internal and may change in any release.
   stdout; `--github` + `--json`/`--md`/`--first-divergence` is a
   usage error, `--html`/`--junit` files write alongside; exit code
   is still the `--fail-on` gate),
+  `diff --sarif out.sarif` / `matrix --sarif out.sarif` (SARIF 2.1.0
+  file for code scanning; atomic write, refuses to overwrite an
+  input trace or share the `--html`/`--junit` path, all clobber
+  checks before any write; alone it suppresses the Markdown stdout
+  like `--junit`, `--json`/`--github` still print alongside; level
+  `"error"` exactly when the `--fail-on` gate exits 1),
   `inspect --json`, `matrix --html out.html` / `matrix --junit out.xml`
-  (both refuse to overwrite any input trace or share one output path;
+  (all refuse to overwrite any input trace or share one output path;
   duplicate labels rejected; `--junit` alone suppresses the Markdown
   stdout like `--html`, `--json` still prints alongside it),
   `export-otel <trace> [--service name] [--out file]` (OTLP/JSON spans

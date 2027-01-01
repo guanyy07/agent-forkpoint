@@ -10,6 +10,8 @@ export { matrixReport, matrixMarkdown, matrixHtml, matrixJunit } from "./matrix.
 export type { MatrixCandidate, MatrixRow, MatrixJunitOptions } from "./matrix.js";
 export { diffGithubAnnotations, matrixGithubAnnotations, GITHUB_ANNOTATION_CAP } from "./github.js";
 export type { DiffGithubOptions, MatrixGithubOptions } from "./github.js";
+export { diffSarif, matrixSarif } from "./sarif.js";
+export type { DiffSarifOptions, MatrixSarifOptions } from "./sarif.js";
 export { captureGitFingerprint } from "./git.js";
 export type { GitFingerprint } from "./git.js";
 export { canonical, fingerprint, redactValue, stripNoise, prepare, aggregateSSE, scanSecrets, scanSecretKeys } from "./normalize.js";

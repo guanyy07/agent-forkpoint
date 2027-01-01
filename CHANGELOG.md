@@ -5,6 +5,43 @@
 Post-0.4.0 work (Roadmap Phase 6 hardening and the inspect/verify/report
 APIs below) ships in 0.5.0; the published 0.4.0 predates it.
 
+- SARIF 2.1.0 reporters: `forkpoint diff <a> <b> --sarif <out.sarif>`
+  (library: `diffSarif(diffReport(...), { failOn, baselineLabel,
+  candidateLabel, toolVersion, category })`) and `forkpoint matrix
+  <baseline> <label=candidate>... --sarif <out.sarif>` (library:
+  `matrixSarif(matrixReport(...), { failOn, baselineLabel,
+  candidateLabels, toolVersion, category })`) for code-scanning
+  consumers (GitHub code scanning via `upload-sarif`, other SARIF
+  ingesters) — persistent, deduplicated alerts where `--github`
+  annotations are per-run log lines and `--junit` feeds test-report
+  UIs. Same gate semantics: drift at/above `--fail-on` is level
+  `error`, below the gate `warning`, so `error` results exist
+  exactly when the CLI exits 1 (matrix warn-only default preserved
+  — warnings only, exit 0); the file never changes the exit code.
+  One result per drifted step (`ruleId` per drift status) or per
+  drifted variant (`forkpoint/matrix-variant-drift`); identical /
+  all-identical is empty `results`, so an upload under the same
+  category closes previously reported alerts. Results anchor to
+  the whole candidate cassette artifact (region line 1 — cassette
+  steps are not source lines; step, label, differing paths and
+  verdict ride in the message and `properties`), fingerprints
+  exclude the absolute step and cassette labels (unrelated
+  insertions/renames do not reopen alerts; identical drift
+  occurrences stay distinct), no `security-severity` (drift is not
+  a vulnerability), no request/response bodies, cassette/caller
+  strings sanitized and URI segments percent-encoded. Atomic
+  write; refuses to overwrite an input trace or share the
+  `--html`/`--junit` path (all clobber checks before any write);
+  alone it suppresses the Markdown stdout, `--json`/`--github`
+  still print alongside. Follows GitHub's documented SARIF support
+  subset; not yet uploaded to a real code-scanning instance.
+  167 tests.
+- Docs: `docs/index.html` (GitHub Pages) now documents the
+  `--github` annotations (missing since they shipped) alongside
+  the SARIF reporters — quickstart lines, a CI-gate subsection
+  covering all three report dialects with gate semantics and the
+  warn-only matrix default, matrix recipe and FAQ updated.
+
 - GitHub Actions annotations: `forkpoint diff <a> <b> --github`
   (library: `diffGithubAnnotations(diffReport(...), { failOn,
   baselineLabel, candidateLabel, maxAnnotations })`) and

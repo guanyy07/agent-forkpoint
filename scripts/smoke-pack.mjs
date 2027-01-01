@@ -54,7 +54,8 @@ import * as fp from "agent-forkpoint";
 const expected = ["FlightRecorder","ReplayMissError","wrapFetch","wrapMcpClient",
   "diffTraces","diffMarkdown","diffHtml","diffReport","diffJunit","inspectTrace","verifyTrace",
   "verifyTraceText","readTrace","writeTrace","parseTrace","serializeTrace",
-  "migrateTrace","TraceWriter","matrixReport","matrixMarkdown","matrixHtml",
+  "migrateTrace","TraceWriter","matrixReport","matrixMarkdown","matrixHtml","matrixJunit",
+  "diffGithubAnnotations","matrixGithubAnnotations","diffSarif","matrixSarif","traceToOtlp",
   "captureGitFingerprint","canonical","fingerprint","redactValue","stripNoise",
   "prepare","aggregateSSE","scanSecrets","scanSecretKeys"];
 for (const name of expected) assert.equal(typeof fp[name], "function", "missing export " + name);

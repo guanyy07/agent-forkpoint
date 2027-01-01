@@ -6,6 +6,7 @@ import { inspectTrace, verifyTraceText } from "./inspect.js";
 import { atomicWriteFile, migrateTrace, readTrace, serializeTrace } from "./store.js";
 import { matrixHtml, matrixJunit, matrixMarkdown, matrixReport } from "./matrix.js";
 import { diffGithubAnnotations, matrixGithubAnnotations } from "./github.js";
+import { diffSarif, matrixSarif } from "./sarif.js";
 import { traceToOtlp } from "./otel.js";
 
 /** Kept in sync with package.json by test/cli-interface.test.ts (the
@@ -21,7 +22,8 @@ Usage:
                                                 where it forked, what kind of
                                                 change, shared prefix, cascade
   forkpoint diff <baseline.jsonl> <candidate.jsonl> [--md] [--json] [--github]
-                 [--html <out.html>] [--junit <out.xml>] [--first-divergence]
+                 [--html <out.html>] [--junit <out.xml>] [--sarif <out.sarif>]
+                 [--first-divergence]
                  [--fail-on fatal|warn|never]
                  [--write-tools tool1,tool2]   Full trajectory diff
                                                 (--first-divergence = fork;
@@ -32,21 +34,29 @@ Usage:
                                                 --junit writes JUnit XML for
                                                 GitLab/Jenkins test reports,
                                                 failures = drift at/above
-                                                --fail-on, same gate as exit 1)
+                                                --fail-on, same gate as exit 1;
+                                                --sarif writes SARIF 2.1.0 for
+                                                code scanning, level error =
+                                                drift at/above --fail-on,
+                                                same gate as exit 1)
   forkpoint inspect <trace.jsonl> [--json]
   forkpoint verify <trace.jsonl>          Scan for un-redacted secrets (pre-commit)
   forkpoint accept <candidate.jsonl> <baseline.jsonl> [--allow-secrets]
                                                 Promote candidate to baseline (refuses un-redacted secrets)
   forkpoint migrate <trace.jsonl> [out.jsonl]   Upgrade a v1 cassette to schema v2 (default: in place)
   forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--github]
-                 [--html <out.html>] [--junit <out.xml>] [--fail-on never|warn|fatal]
+                 [--html <out.html>] [--junit <out.xml>] [--sarif <out.sarif>]
+                 [--fail-on never|warn|fatal]
                                                 Multi-variant verdict table (warn-only unless --fail-on;
                                                 --github prints GitHub Actions annotations, one per
                                                 drifted variant, ::error = variants at/above
                                                 --fail-on — so none by default;
                                                 --junit writes JUnit XML, one testcase per variant,
                                                 failures = variants at/above --fail-on, same gate
-                                                as exit 1 — so none by default)
+                                                as exit 1 — so none by default;
+                                                --sarif writes SARIF 2.1.0, one result per
+                                                drifted variant, level error = variants
+                                                at/above --fail-on — so none by default)
   forkpoint export-otel <trace.jsonl> [--service <name>] [--out <file.otlp.json>]
                                                 Export as OTLP/JSON spans (GenAI core
                                                 attributes) for an OTel Collector;
@@ -64,13 +74,13 @@ function fail(msg: string): never {
 }
 
 const ALLOWED_FLAGS: Record<string, { bool: string[]; value: string[] }> = {
-  diff: { bool: ["--md", "--json", "--github", "--first-divergence", "--first-fork"], value: ["--html", "--junit", "--fail-on", "--write-tools"] },
+  diff: { bool: ["--md", "--json", "--github", "--first-divergence", "--first-fork"], value: ["--html", "--junit", "--sarif", "--fail-on", "--write-tools"] },
   fork: { bool: ["--json"], value: ["--fail-on", "--write-tools"] },
   inspect: { bool: ["--json"], value: [] },
   verify: { bool: [], value: [] },
   accept: { bool: ["--allow-secrets"], value: [] },
   migrate: { bool: [], value: [] },
-  matrix: { bool: ["--json", "--github"], value: ["--fail-on", "--html", "--junit"] },
+  matrix: { bool: ["--json", "--github"], value: ["--fail-on", "--html", "--junit", "--sarif"] },
   "export-otel": { bool: [], value: ["--service", "--out"] },
 };
 
@@ -180,14 +190,30 @@ function main(argv: string[]): void {
       if (junitOut && (sameFile(junitOut, aPath) || sameFile(junitOut, bPath))) {
         fail("--junit output must not overwrite an input trace");
       }
-      if (htmlOut && junitOut && sameFile(htmlOut, junitOut)) {
-        fail("--html and --junit outputs must be different files");
+      const sarifOut = flag("--sarif");
+      if (sarifOut && (sameFile(sarifOut, aPath) || sameFile(sarifOut, bPath))) {
+        fail("--sarif output must not overwrite an input trace");
+      }
+      // All clobber checks before any write: a refused output must
+      // not leave a fresh sibling report behind.
+      for (const [xName, x, yName, y] of [
+        ["--html", htmlOut, "--junit", junitOut],
+        ["--html", htmlOut, "--sarif", sarifOut],
+        ["--junit", junitOut, "--sarif", sarifOut],
+      ] as const) {
+        if (x && y && sameFile(x, y)) {
+          fail(`${xName} and ${yName} outputs must be different files`);
+        }
       }
       if (htmlOut) atomicWriteFile(htmlOut, diffHtml(diff, a, b, {
         baselineLabel: aPath, candidateLabel: bPath, ...(wt ? { writeTools: wt } : {}),
       }));
       if (junitOut) atomicWriteFile(junitOut, diffJunit(diffReport(diff, a, b), {
         failOn: failOn as "fatal" | "warn" | "never", baselineLabel: aPath, candidateLabel: bPath,
+      }));
+      if (sarifOut) atomicWriteFile(sarifOut, diffSarif(diffReport(diff, a, b), {
+        failOn: failOn as "fatal" | "warn" | "never", baselineLabel: aPath,
+        candidateLabel: bPath, toolVersion: VERSION,
       }));
       if (flags.has("--github"))
         process.stdout.write(diffGithubAnnotations(diffReport(diff, a, b), {
@@ -200,9 +226,10 @@ function main(argv: string[]): void {
         }, null, 2));
       else if (flags.has("--json")) console.log(JSON.stringify(diffReport(diff, a, b), null, 2));
       else if (firstOnly) process.stdout.write(formatFirstDivergence(diff, a, b, aPath, bPath));
-      else if (flags.has("--md") || (!htmlOut && !junitOut)) process.stdout.write(diffMarkdown(diff, aPath, bPath));
+      else if (flags.has("--md") || (!htmlOut && !junitOut && !sarifOut)) process.stdout.write(diffMarkdown(diff, aPath, bPath));
       if (htmlOut) console.error(`HTML report written to ${htmlOut}`);
       if (junitOut) console.error(`JUnit report written to ${junitOut}`);
+      if (sarifOut) console.error(`SARIF report written to ${sarifOut}`);
       const bad = failOn === "never" ? false
         : failOn === "warn" ? diff.verdict !== "identical"
         : diff.verdict === "fatal-drift";
@@ -284,6 +311,7 @@ function main(argv: string[]): void {
       const rows = matrixReport(baseline, candidates.map(({ label, trace }) => ({ label, trace })));
       const matrixHtmlOut = flag("--html");
       const matrixJunitOut = flag("--junit");
+      const matrixSarifOut = flag("--sarif");
       // All clobber checks before any write, as in diff: a refused
       // --junit must not leave a fresh --html behind (or vice versa).
       if (matrixHtmlOut &&
@@ -294,8 +322,18 @@ function main(argv: string[]): void {
           (sameFile(matrixJunitOut, basePath) || candidates.some((c) => sameFile(matrixJunitOut, c.path)))) {
         fail("--junit output must not overwrite an input trace");
       }
-      if (matrixHtmlOut && matrixJunitOut && sameFile(matrixHtmlOut, matrixJunitOut)) {
-        fail("--html and --junit outputs must be different files");
+      if (matrixSarifOut &&
+          (sameFile(matrixSarifOut, basePath) || candidates.some((c) => sameFile(matrixSarifOut, c.path)))) {
+        fail("--sarif output must not overwrite an input trace");
+      }
+      for (const [xName, x, yName, y] of [
+        ["--html", matrixHtmlOut, "--junit", matrixJunitOut],
+        ["--html", matrixHtmlOut, "--sarif", matrixSarifOut],
+        ["--junit", matrixJunitOut, "--sarif", matrixSarifOut],
+      ] as const) {
+        if (x && y && sameFile(x, y)) {
+          fail(`${xName} and ${yName} outputs must be different files`);
+        }
       }
       if (matrixHtmlOut) {
         atomicWriteFile(matrixHtmlOut, matrixHtml(rows, basePath));
@@ -309,6 +347,15 @@ function main(argv: string[]): void {
         }));
         console.error(`JUnit report written to ${matrixJunitOut}`);
       }
+      if (matrixSarifOut) {
+        atomicWriteFile(matrixSarifOut, matrixSarif(rows, {
+          failOn: failOn as "fatal" | "warn" | "never",
+          baselineLabel: basePath,
+          candidateLabels: Object.fromEntries(candidates.map((c) => [c.label, c.path])),
+          toolVersion: VERSION,
+        }));
+        console.error(`SARIF report written to ${matrixSarifOut}`);
+      }
       if (flags.has("--json")) console.log(JSON.stringify(rows, null, 2));
       else if (flags.has("--github"))
         process.stdout.write(matrixGithubAnnotations(rows, {
@@ -316,7 +363,7 @@ function main(argv: string[]): void {
           baselineLabel: basePath,
           candidateLabels: Object.fromEntries(candidates.map((c) => [c.label, c.path])),
         }));
-      else if (!matrixHtmlOut && !matrixJunitOut) process.stdout.write(matrixMarkdown(rows, basePath));
+      else if (!matrixHtmlOut && !matrixJunitOut && !matrixSarifOut) process.stdout.write(matrixMarkdown(rows, basePath));
       const bad = failOn === "warn" ? rows.some((r) => r.verdict !== "identical")
         : failOn === "fatal" ? rows.some((r) => r.verdict === "fatal-drift")
         : false;

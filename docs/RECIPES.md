@@ -48,9 +48,14 @@ forkpoint matrix traces/baseline.jsonl \
 ```
 
 Output is a Markdown verdict table (first fork, drift steps, tokens,
-Δ tokens), `--json`, `--html out.html`, or `--junit out.xml` (JUnit
+Δ tokens), `--json`, `--html out.html`, `--junit out.xml` (JUnit
 XML for GitLab/Jenkins, one testcase per variant, failures matching
-the `--fail-on` gate — so none by default). **Warn-only by
+the `--fail-on` gate — so none by default), `--github` (GitHub
+Actions annotations, one per drifted variant), or `--sarif
+out.sarif` (SARIF 2.1.0 for code scanning, one result per drifted
+variant, level `error` matching the gate — so none by default;
+upload with `github/codeql-action/upload-sarif` under its own
+`category`). **Warn-only by
 default** — exit code stays 0 unless you pass
 `--fail-on warn|fatal`. Matrix reds are sampling signals; the
 deterministic gate remains strict-replay / `diff`.

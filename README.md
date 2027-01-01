@@ -91,6 +91,7 @@ npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --md --fail-on f
 npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --html report.html
 npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --junit junit.xml   # GitLab/Jenkins test report
 npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --github   # GitHub Actions ::error/::warning annotations
+npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --sarif results.sarif   # SARIF 2.1.0 for code scanning
 npx forkpoint inspect traces/baseline.jsonl
 npx forkpoint verify traces/baseline.jsonl     # pre-commit secret scan
 npx forkpoint accept traces/candidate.jsonl traces/baseline.jsonl
@@ -103,8 +104,10 @@ for private baselines).
 `diff`/`inspect` also take `--json`; `diff --write-tools tool1,tool2`
 declares write tools whose names match no built-in write hint;
 `matrix --html out.html` renders the variant table as a report,
-`matrix --junit out.xml` emits it as JUnit XML, and
-`diff`/`matrix --github` print GitHub Actions annotations (see below).
+`matrix --junit out.xml` emits it as JUnit XML,
+`diff`/`matrix --github` print GitHub Actions annotations, and
+`diff`/`matrix --sarif out.sarif` write SARIF 2.1.0 for code
+scanning (see below).
 
 ## Real demo output
 
@@ -204,6 +207,78 @@ crafted newline-injection inputs), but `--github` output has not
 yet been rendered inside a real GitHub Actions run — if the checks
 UI shows something different, that is a bug report we want.
 
+## SARIF for code scanning
+
+`forkpoint diff a.jsonl b.jsonl --sarif results.sarif` (library:
+`diffSarif(diffReport(diff, a, b), { failOn })`) projects the same
+frozen diff report into [SARIF 2.1.0](https://json.schemastore.org/sarif-2.1.0.json)
+for code-scanning consumers — GitHub code scanning via
+`github/codeql-action/upload-sarif`, or any other SARIF ingester.
+Where `--github` annotations live for one run's log and `--junit`
+feeds test-report UIs, SARIF results become persistent alerts:
+they dedupe across runs via `partialFingerprints`, can be triaged
+or dismissed, and close when a later upload under the same
+category no longer reports them. One result per drifted step
+(`ruleId` per drift status: `forkpoint/arg-drift`,
+`forkpoint/output-drift`, `forkpoint/added`, `forkpoint/removed`,
+`forkpoint/order-drift`), gate semantics mirroring the exit code
+exactly as with `--junit`/`--github`: drift at/above `--fail-on`
+is level `error`, drift below the gate `warning`, so `error`
+results exist exactly when the command exits 1. An identical
+trajectory is an empty `results` array — deliberately, because an
+empty upload under the same category is how code scanning closes
+previously reported alerts. Fingerprints exclude the absolute step
+number and the cassette labels, so an unrelated step inserted
+earlier (or a renamed file) does not reopen every alert; identical
+drift occurring twice stays two alerts via an occurrence ordinal.
+No `security-severity` is emitted — trajectory drift is a
+correctness signal, not a vulnerability — and no
+request/response bodies are included.
+
+Location, honestly: SARIF consumers require a physical location to
+display a result, but a cassette step is not a source line (the
+same reason `--github` emits no `file=`/`line=`). Every result
+therefore anchors to the whole candidate cassette artifact
+(`artifactLocation.uri` = the candidate path, region line 1) and
+carries the step number, tool/model label, differing paths and
+verdict in the message and `properties` instead of pretending
+step N is line N of anything. Pass a repo-relative candidate path
+for the alert to land on a file GitHub can show.
+
+`forkpoint matrix baseline.jsonl label=candidate.jsonl... --sarif
+matrix.sarif` (library: `matrixSarif(matrixReport(...), { failOn })`)
+emits one result per drifted variant under rule
+`forkpoint/matrix-variant-drift`, with the same gate semantics and
+the warn-only default intact: a plain `matrix --sarif` has only
+`warning` results and exits 0 even when variants drifted;
+`--fail-on warn|fatal` turns gated variants into `error`s exactly
+when the command exits 1. All-identical (or empty) matrices are
+empty `results`. `--sarif` is a file reporter like `--junit`:
+atomic write, refuses to overwrite an input trace or share the
+`--html`/`--junit` path, alone it suppresses the Markdown stdout,
+and `--json`/`--github`/`--md` still print alongside it.
+
+```yaml
+permissions:
+  contents: read
+  security-events: write   # required to upload SARIF to code scanning
+steps:
+  - uses: actions/checkout@v4
+  - run: npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --sarif results.sarif --fail-on fatal
+  - uses: github/codeql-action/upload-sarif@v3
+    if: always()   # upload even when the gate above exits 1
+    with:
+      sarif_file: results.sarif
+      category: agent-forkpoint   # one category per distinct diff/matrix
+```
+
+Honest boundary: the output follows GitHub's documented SARIF
+support subset (required `$schema`/`version`/rules/results/
+locations/`partialFingerprints` properties) and is covered by
+unit/CLI tests, but it has not yet been uploaded to a real GitHub
+code-scanning instance — if the Security tab shows something
+different, that is a bug report we want.
+
 ## JUnit XML for GitLab / Jenkins
 
 `forkpoint diff a.jsonl b.jsonl --junit junit.xml` (library:
@@ -261,10 +336,11 @@ Everything the CLI does is importable (see [docs/API.md](docs/API.md)
 for stability): `diffTraces` / `diffMarkdown` / `diffHtml` /
 `diffReport` (JSON report) / `diffJunit` (JUnit XML projection of the
 report) / `diffGithubAnnotations` (GitHub Actions workflow-command
-annotations), `inspectTrace` (aggregate stats),
+annotations) / `diffSarif` (SARIF 2.1.0 for code scanning),
+`inspectTrace` (aggregate stats),
 `verifyTrace` / `verifyTraceText` (secret-shape + secret-key scan),
 `matrixReport` / `matrixMarkdown` / `matrixHtml` / `matrixJunit` /
-`matrixGithubAnnotations`,
+`matrixGithubAnnotations` / `matrixSarif`,
 plus adapters
 `recorder.wrapTool(name, fn)` / `recorder.wrapLlm(fn)` for non-MCP
 tools and experimental `interceptors: [{ onEvent }]` observers
@@ -284,7 +360,7 @@ capabilities, and note where they are simply stronger.
 | Replay | Frozen-tools (live LLM, frozen MCP) + strict-replay, fail-closed on miss | Deterministic replay of recorded runs; gate = live LLM, mocked tools, N trials | Byte-identical HTTP replay; miss = 501 + first differing message | Deterministic replay + **chaos fault injection** (429/503, truncated streams, MCP errors) |
 | First divergence | **First-class**: `forkpoint fork` — step, attribution (request / tool-call / output drift), shared prefix, cascade count | Diff when replay diverges; MAST failure classification + culprit span in dashboard | Names the first message that diverged on a cassette miss | Field-level drift diffs, `firstDiffPath` in JUnit properties |
 | Write safety | Write-tool drift/miss = FATAL, never falls through to a live write | Mocked tools in the gate | Miss never falls back to the real API | Scrub-before-disk secrets/PII; SARIF security guards |
-| Extras | Self-contained HTML report, parallel fan-out identity, streaming chunk fidelity | **Dashboard, diagnosis, one-click pytest generation** | SSE frame-faithful replay; smallest possible footprint | **24 scorers incl. LLM judge, SARIF, playground, evalite migration** |
+| Extras | Self-contained HTML report, SARIF/JUnit/GitHub-annotation reporters, parallel fan-out identity, streaming chunk fidelity | **Dashboard, diagnosis, one-click pytest generation** | SSE frame-faithful replay; smallest possible footprint | **24 scorers incl. LLM judge, SARIF, playground, evalite migration** |
 | Gaps (ours) | Node/TS only, no dashboard, no scorers/judge, no fault injection, no proxy mode | Early alpha; streaming recorded as placeholder; Python only | LLM HTTP only (no MCP semantics); cannot intercept hardcoded URLs | Broader surface = more to adopt; eval-suite framing, not a single-question gate |
 
 **Choose AgentReplay instead if** you want production-failure capture

@@ -224,6 +224,15 @@ Goal: let others extend capture without forking core.
       escaping against newline injection) done 2027-01-01, matrix
       warn-only default intact; documented workflow-command syntax,
       not yet rendered inside a real GitHub Actions run.
+- [x] SARIF 2.1.0 reporters (`diff --sarif` / `matrix --sarif`,
+      `diffSarif` / `matrixSarif` over the frozen diffReport / matrix
+      rows; level `error` == exit-1 gate, below-gate `warning`,
+      identical = empty results so an upload closes prior alerts,
+      whole-cassette location anchor instead of a fabricated source
+      line, step/label-free partialFingerprints for dedupe) done
+      2027-01-01, matrix warn-only default intact; GitHub's
+      documented SARIF support subset, not yet uploaded to a real
+      code-scanning instance.
 - [ ] Real-user evidence: ≥3 external repos using the Action, issues
       triaged, at least one roadmap item reprioritized by user feedback.
 - Acceptance: v1.0 tag + GitHub Release + npm `latest`, owner-approved.

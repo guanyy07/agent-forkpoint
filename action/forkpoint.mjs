@@ -798,7 +798,7 @@ function diffJunit(report, opts = {}) {
     throw new Error(`diffJunit: failOn must be fatal|warn|never, got "${String(failOn)}"`);
   }
   const gated = (e) => e.status !== "same" && (failOn === "warn" || failOn === "fatal" && e.severity === "fatal");
-  const pathsText2 = (e) => {
+  const pathsText3 = (e) => {
     const paths = e.differingPaths ?? [];
     const shown = paths.slice(0, 50).map((p) => truncateCodePoints(xmlChars(p), 200));
     return shown.join(", ") + (paths.length > 50 ? `, \u2026 and ${paths.length - 50} more` : "");
@@ -806,7 +806,7 @@ function diffJunit(report, opts = {}) {
   const detail = (e, step) => [
     `step ${step}: ${e.label} \u2014 ${e.status} [${e.severity}]` + (step === report.firstFork ? " (first fork)" : e.downstream ? " (downstream of first fork)" : ""),
     `baseline step: ${e.aIndex ?? "\u2014"} \xB7 candidate step: ${e.bIndex ?? "\u2014"}`,
-    ...(e.differingPaths?.length ?? 0) > 0 ? [`differs at: ${pathsText2(e)}`] : [],
+    ...(e.differingPaths?.length ?? 0) > 0 ? [`differs at: ${pathsText3(e)}`] : [],
     `verdict: ${report.verdict} \xB7 fail-on: ${failOn}`,
     ...step === report.firstFork ? ["Fix the first fork first; downstream drift is likely cascade."] : e.downstream ? ["Downstream of the first fork \u2014 likely cascade; fix the fork first."] : []
   ];
@@ -819,7 +819,7 @@ function diffJunit(report, opts = {}) {
     if (e.status === "same") return base;
     if (gated(e)) {
       return { ...base, failure: {
-        message: `step ${step}: ${e.label} ${e.status} [${e.severity}]` + (step === report.firstFork ? " (first fork)" : "") + ((e.differingPaths?.length ?? 0) > 0 ? ` differs at ${pathsText2(e)}` : ""),
+        message: `step ${step}: ${e.label} ${e.status} [${e.severity}]` + (step === report.firstFork ? " (first fork)" : "") + ((e.differingPaths?.length ?? 0) > 0 ? ` differs at ${pathsText3(e)}` : ""),
         type: e.status,
         body: detail(e, step).join("\n")
       } };
@@ -1365,6 +1365,246 @@ function matrixGithubAnnotations(rows, opts = {}) {
   return lines.join("\n") + "\n";
 }
 
+// src/sarif.ts
+function checkedFailOn2(failOn, fallback, who) {
+  const v = failOn ?? fallback;
+  if (v !== "fatal" && v !== "warn" && v !== "never") {
+    throw new Error(`${who}: failOn must be fatal|warn|never, got "${String(v)}"`);
+  }
+  return v;
+}
+var SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+function checkedToolVersion(v, who) {
+  if (v === void 0) return void 0;
+  if (!SEMVER.test(v)) {
+    throw new Error(`${who}: toolVersion must be a semantic version, got "${v}"`);
+  }
+  return v;
+}
+function checkedCategory(v, who) {
+  if (v === void 0) return void 0;
+  if (v.length === 0 || /[\u0000-\u001f\u007f-\u009f]/.test(v)) {
+    throw new Error(`${who}: category must be a non-empty string without control characters`);
+  }
+  return v.endsWith("/") ? v : `${v}/`;
+}
+function truncateCodePoints3(s, cap) {
+  if (s.length <= cap) return s;
+  const pts = Array.from(s);
+  if (pts.length <= cap) return s;
+  return `${pts.slice(0, cap).join("")}\u2026 [truncated ${pts.length - cap} chars]`;
+}
+function clean(s, cap) {
+  let out = "";
+  for (const ch of s) {
+    const cp = ch.codePointAt(0);
+    if (cp >= 55296 && cp <= 57343) out += "\uFFFD";
+    else if (cp < 32 || cp >= 127 && cp <= 159) out += " ";
+    else out += ch;
+  }
+  return truncateCodePoints3(out, cap);
+}
+var LABEL_CAP2 = 200;
+var PATH_CAP2 = 120;
+var MAX_PATHS_SHOWN2 = 10;
+function artifactUri(label2, fallback) {
+  let p = (label2 ?? "").trim().replace(/\\/g, "/");
+  while (p.startsWith("./")) p = p.slice(2);
+  if (p === "" || p === ".") return fallback;
+  return p.split("/").map((seg) => encodeURIComponent(clean(seg, 1024))).join("/");
+}
+var RULES = [
+  {
+    id: "forkpoint/arg-drift",
+    name: "TrajectoryArgDrift",
+    short: "Agent step changed its request or tool-call arguments",
+    full: "A trajectory step's request (LLM prompt/model/params or MCP tool-call arguments) differs from the baseline cassette at the aligned step.",
+    help: "Fix the first fork first; downstream drift is likely cascade. Re-run `forkpoint diff <baseline> <candidate> --md` for the full diff, or `forkpoint fork` for the first divergence only. If the change is intended, review it and promote the candidate with `forkpoint accept`."
+  },
+  {
+    id: "forkpoint/output-drift",
+    name: "TrajectoryOutputDrift",
+    short: "Agent step returned a different response",
+    full: "A trajectory step sent the same request as the baseline but the recorded response (or event status) differs.",
+    help: "Same request, different response \u2014 output moved. Check whether the tool/model behind this step changed, then fix the first fork first; downstream drift is likely cascade."
+  },
+  {
+    id: "forkpoint/added",
+    name: "TrajectoryAddedStep",
+    short: "Candidate trajectory took an extra step",
+    full: "The candidate trajectory contains a step with no counterpart in the baseline cassette.",
+    help: "The candidate took an extra step here. If it is a write tool, treat it as fatal until reviewed; if intended, promote the candidate with `forkpoint accept` after review."
+  },
+  {
+    id: "forkpoint/removed",
+    name: "TrajectoryRemovedStep",
+    short: "Candidate trajectory skipped a baseline step",
+    full: "A baseline step has no counterpart in the candidate trajectory \u2014 the agent skipped it.",
+    help: "The candidate skipped this step. If it was a write tool, treat it as fatal until reviewed; if intended, promote the candidate with `forkpoint accept` after review."
+  },
+  {
+    id: "forkpoint/order-drift",
+    name: "TrajectoryOrderDrift",
+    short: "Agent steps executed in a different order",
+    full: "Aligned trajectory steps changed their relative order (outside an explicitly marked parallel group).",
+    help: "Order can carry write-then-read semantics. Pin identity with callId / parallel groups if the reordering is benign concurrency, otherwise fix the first fork first."
+  },
+  {
+    id: "forkpoint/matrix-variant-drift",
+    name: "TrajectoryMatrixVariantDrift",
+    short: "Matrix variant trajectory drifted from the baseline",
+    full: "A multi-variant matrix candidate (model/prompt variant recorded with frozen tools) forked from the baseline trajectory.",
+    help: "Matrix reds are sampling signals, not a deterministic gate: re-run the variant, and use `forkpoint diff <baseline> <candidate> --md` for the step-level diff. The deterministic gate remains strict-replay / `forkpoint diff`."
+  }
+];
+function ruleIndex(id) {
+  return RULES.findIndex((r) => r.id === id);
+}
+function sarifLog(results, runProperties, toolVersion, category) {
+  const log = {
+    $schema: "https://json.schemastore.org/sarif-2.1.0.json",
+    version: "2.1.0",
+    runs: [{
+      tool: {
+        driver: {
+          name: "agent-forkpoint",
+          ...toolVersion !== void 0 ? { semanticVersion: toolVersion } : {},
+          informationUri: "https://github.com/guanyy07/agent-forkpoint",
+          rules: RULES.map((r) => ({
+            id: r.id,
+            name: r.name,
+            shortDescription: { text: r.short },
+            fullDescription: { text: r.full },
+            help: {
+              text: r.help,
+              markdown: `${r.help}
+
+See [SARIF reporting in the agent-forkpoint README](https://github.com/guanyy07/agent-forkpoint#sarif-for-code-scanning).`
+            },
+            defaultConfiguration: { level: "warning" },
+            properties: {
+              tags: ["agent-forkpoint", "trajectory-drift"],
+              precision: "high",
+              "problem.severity": "warning"
+            }
+          }))
+        }
+      },
+      ...category !== void 0 ? { automationDetails: { id: category } } : {},
+      results,
+      properties: runProperties
+    }]
+  };
+  return JSON.stringify(log, null, 2) + "\n";
+}
+function location(uri) {
+  return [{
+    physicalLocation: {
+      artifactLocation: { uri },
+      region: { startLine: 1, startColumn: 1, endColumn: 2 }
+    }
+  }];
+}
+function partialFingerprints(seed) {
+  const hash = sha256(seed);
+  return { primaryLocationLineHash: hash, "forkpoint/v1": hash };
+}
+function pathsText2(e) {
+  const paths = e.differingPaths ?? [];
+  const shown = paths.slice(0, MAX_PATHS_SHOWN2).map((p) => clean(p, PATH_CAP2));
+  return shown.join(", ") + (paths.length > MAX_PATHS_SHOWN2 ? `, \u2026 and ${paths.length - MAX_PATHS_SHOWN2} more` : "");
+}
+function diffSarif(report, opts = {}) {
+  const failOn = checkedFailOn2(opts.failOn, "fatal", "diffSarif");
+  const toolVersion = checkedToolVersion(opts.toolVersion, "diffSarif");
+  const category = checkedCategory(opts.category, "diffSarif");
+  const gated = (e) => e.status !== "same" && (failOn === "warn" || failOn === "fatal" && e.severity === "fatal");
+  const uri = artifactUri(opts.candidateLabel, "candidate.jsonl");
+  const seen = /* @__PURE__ */ new Map();
+  const results = report.entries.map((entry, step) => ({ entry, step })).filter(({ entry }) => entry.status !== "same").map(({ entry: e, step }) => {
+    const ruleId = `forkpoint/${e.status}`;
+    const paths = (e.differingPaths ?? []).slice(0, MAX_PATHS_SHOWN2).map((p) => clean(p, PATH_CAP2));
+    const seedBase = ["diff", ruleId, e.label, ...e.differingPaths ?? []].join("\0");
+    const occurrence = seen.get(seedBase) ?? 0;
+    seen.set(seedBase, occurrence + 1);
+    const isFork = step === report.firstFork;
+    const message = `Step ${step}: ${clean(e.label, LABEL_CAP2)} \u2014 ${e.status} [${e.severity}]${isFork ? " (first fork)" : e.downstream ? " (downstream of first fork)" : ""}.${paths.length > 0 ? ` Differs at: ${pathsText2(e)}.` : ""} Baseline step: ${e.aIndex ?? "\u2014"} \xB7 candidate step: ${e.bIndex ?? "\u2014"}. Verdict: ${report.verdict} \xB7 fail-on: ${failOn}.` + (isFork ? " Fix the first fork first; downstream drift is likely cascade." : e.downstream ? " Downstream of the first fork \u2014 likely cascade; fix the fork first." : "");
+    return {
+      ruleId,
+      ruleIndex: ruleIndex(ruleId),
+      level: gated(e) ? "error" : "warning",
+      message: { text: message },
+      locations: location(uri),
+      partialFingerprints: partialFingerprints(`${seedBase}\0${occurrence}`),
+      properties: {
+        "forkpoint/step": step,
+        "forkpoint/status": e.status,
+        "forkpoint/severity": e.severity,
+        "forkpoint/firstFork": isFork,
+        "forkpoint/downstream": e.downstream,
+        ...e.aIndex !== void 0 ? { "forkpoint/baselineStep": e.aIndex } : {},
+        ...e.bIndex !== void 0 ? { "forkpoint/candidateStep": e.bIndex } : {},
+        ...paths.length > 0 ? { "forkpoint/differingPaths": paths } : {}
+      }
+    };
+  });
+  return sarifLog(results, {
+    "forkpoint/verdict": report.verdict,
+    "forkpoint/failOn": failOn,
+    "forkpoint/firstFork": report.firstFork,
+    "forkpoint/summary": report.summary,
+    ...report.tokenDeltaPct !== null ? { "forkpoint/tokenDeltaPct": report.tokenDeltaPct } : {},
+    ...opts.baselineLabel !== void 0 ? { "forkpoint/baseline": clean(opts.baselineLabel, LABEL_CAP2) } : {},
+    ...opts.candidateLabel !== void 0 ? { "forkpoint/candidate": clean(opts.candidateLabel, LABEL_CAP2) } : {}
+  }, toolVersion, category);
+}
+function matrixSarif(rows, opts = {}) {
+  const failOn = checkedFailOn2(opts.failOn, "never", "matrixSarif");
+  const toolVersion = checkedToolVersion(opts.toolVersion, "matrixSarif");
+  const category = checkedCategory(opts.category, "matrixSarif");
+  const gated = (r) => failOn === "warn" ? r.verdict !== "identical" : failOn === "fatal" ? r.verdict === "fatal-drift" : false;
+  const ruleId = "forkpoint/matrix-variant-drift";
+  const results = rows.filter((r) => r.verdict !== "identical").map((r) => {
+    const candidate = opts.candidateLabels?.[r.label];
+    const uri = artifactUri(
+      typeof candidate === "string" ? candidate : void 0,
+      `agent-forkpoint/${encodeURIComponent(clean(r.label, LABEL_CAP2))}.jsonl`
+    );
+    const driftSteps = r.summary["arg-drift"] + r.summary["output-drift"] + r.summary.added + r.summary.removed + r.summary["order-drift"];
+    const message = `Variant ${clean(r.label, LABEL_CAP2)}: ${r.verdict}.` + (r.firstFork === null ? " First fork: none." : ` First fork: step ${r.firstFork}${r.firstForkLabel ? ` ${clean(r.firstForkLabel, LABEL_CAP2)}` : ""}.`) + ` Drift steps: ${driftSteps} (same ${r.summary.same} \xB7 arg-drift ${r.summary["arg-drift"]} \xB7 output-drift ${r.summary["output-drift"]} \xB7 added ${r.summary.added} \xB7 removed ${r.summary.removed} \xB7 order-drift ${r.summary["order-drift"]}). Tokens: ${r.tokens} \xB7 \u0394 tokens: ` + (r.tokenDeltaPct === null || !Number.isFinite(r.tokenDeltaPct) ? "\u2014" : `${r.tokenDeltaPct >= 0 ? "+" : ""}${r.tokenDeltaPct.toFixed(1)}%`) + `. Fail-on: ${failOn}.`;
+    return {
+      ruleId,
+      ruleIndex: ruleIndex(ruleId),
+      level: gated(r) ? "error" : "warning",
+      message: { text: message },
+      locations: location(uri),
+      // Variant label is the identity (matrix rows are keyed by it);
+      // first-fork label/paths are detail that may move as the
+      // variant evolves without reopening the alert.
+      partialFingerprints: partialFingerprints(
+        ["matrix", ruleId, r.label].join("\0")
+      ),
+      properties: {
+        "forkpoint/variant": clean(r.label, LABEL_CAP2),
+        "forkpoint/verdict": r.verdict,
+        "forkpoint/firstFork": r.firstFork,
+        ...r.firstForkLabel !== null ? { "forkpoint/firstForkLabel": clean(r.firstForkLabel, LABEL_CAP2) } : {},
+        "forkpoint/driftSteps": driftSteps,
+        "forkpoint/tokens": r.tokens,
+        ...r.tokenDeltaPct !== null && Number.isFinite(r.tokenDeltaPct) ? { "forkpoint/tokenDeltaPct": r.tokenDeltaPct } : {}
+      }
+    };
+  });
+  return sarifLog(results, {
+    "forkpoint/failOn": failOn,
+    "forkpoint/variants": rows.length,
+    "forkpoint/identical": rows.filter((r) => r.verdict === "identical").length,
+    "forkpoint/drift": rows.filter((r) => r.verdict === "drift").length,
+    "forkpoint/fatalDrift": rows.filter((r) => r.verdict === "fatal-drift").length,
+    ...opts.baselineLabel !== void 0 ? { "forkpoint/baseline": clean(opts.baselineLabel, LABEL_CAP2) } : {}
+  }, toolVersion, category);
+}
+
 // src/otel.ts
 var attrs = (entries) => entries.filter(([, v]) => v !== void 0).map(([key, v]) => ({
   key,
@@ -1495,7 +1735,8 @@ Usage:
                                                 where it forked, what kind of
                                                 change, shared prefix, cascade
   forkpoint diff <baseline.jsonl> <candidate.jsonl> [--md] [--json] [--github]
-                 [--html <out.html>] [--junit <out.xml>] [--first-divergence]
+                 [--html <out.html>] [--junit <out.xml>] [--sarif <out.sarif>]
+                 [--first-divergence]
                  [--fail-on fatal|warn|never]
                  [--write-tools tool1,tool2]   Full trajectory diff
                                                 (--first-divergence = fork;
@@ -1506,21 +1747,29 @@ Usage:
                                                 --junit writes JUnit XML for
                                                 GitLab/Jenkins test reports,
                                                 failures = drift at/above
-                                                --fail-on, same gate as exit 1)
+                                                --fail-on, same gate as exit 1;
+                                                --sarif writes SARIF 2.1.0 for
+                                                code scanning, level error =
+                                                drift at/above --fail-on,
+                                                same gate as exit 1)
   forkpoint inspect <trace.jsonl> [--json]
   forkpoint verify <trace.jsonl>          Scan for un-redacted secrets (pre-commit)
   forkpoint accept <candidate.jsonl> <baseline.jsonl> [--allow-secrets]
                                                 Promote candidate to baseline (refuses un-redacted secrets)
   forkpoint migrate <trace.jsonl> [out.jsonl]   Upgrade a v1 cassette to schema v2 (default: in place)
   forkpoint matrix <baseline.jsonl> <label=candidate.jsonl>... [--json] [--github]
-                 [--html <out.html>] [--junit <out.xml>] [--fail-on never|warn|fatal]
+                 [--html <out.html>] [--junit <out.xml>] [--sarif <out.sarif>]
+                 [--fail-on never|warn|fatal]
                                                 Multi-variant verdict table (warn-only unless --fail-on;
                                                 --github prints GitHub Actions annotations, one per
                                                 drifted variant, ::error = variants at/above
                                                 --fail-on \u2014 so none by default;
                                                 --junit writes JUnit XML, one testcase per variant,
                                                 failures = variants at/above --fail-on, same gate
-                                                as exit 1 \u2014 so none by default)
+                                                as exit 1 \u2014 so none by default;
+                                                --sarif writes SARIF 2.1.0, one result per
+                                                drifted variant, level error = variants
+                                                at/above --fail-on \u2014 so none by default)
   forkpoint export-otel <trace.jsonl> [--service <name>] [--out <file.otlp.json>]
                                                 Export as OTLP/JSON spans (GenAI core
                                                 attributes) for an OTel Collector;
@@ -1536,13 +1785,13 @@ function fail(msg) {
   process.exit(2);
 }
 var ALLOWED_FLAGS = {
-  diff: { bool: ["--md", "--json", "--github", "--first-divergence", "--first-fork"], value: ["--html", "--junit", "--fail-on", "--write-tools"] },
+  diff: { bool: ["--md", "--json", "--github", "--first-divergence", "--first-fork"], value: ["--html", "--junit", "--sarif", "--fail-on", "--write-tools"] },
   fork: { bool: ["--json"], value: ["--fail-on", "--write-tools"] },
   inspect: { bool: ["--json"], value: [] },
   verify: { bool: [], value: [] },
   accept: { bool: ["--allow-secrets"], value: [] },
   migrate: { bool: [], value: [] },
-  matrix: { bool: ["--json", "--github"], value: ["--fail-on", "--html", "--junit"] },
+  matrix: { bool: ["--json", "--github"], value: ["--fail-on", "--html", "--junit", "--sarif"] },
   "export-otel": { bool: [], value: ["--service", "--out"] }
 };
 function sameFile(a, b) {
@@ -1659,8 +1908,18 @@ function main(argv) {
       if (junitOut && (sameFile(junitOut, aPath) || sameFile(junitOut, bPath))) {
         fail("--junit output must not overwrite an input trace");
       }
-      if (htmlOut && junitOut && sameFile(htmlOut, junitOut)) {
-        fail("--html and --junit outputs must be different files");
+      const sarifOut = flag("--sarif");
+      if (sarifOut && (sameFile(sarifOut, aPath) || sameFile(sarifOut, bPath))) {
+        fail("--sarif output must not overwrite an input trace");
+      }
+      for (const [xName, x, yName, y] of [
+        ["--html", htmlOut, "--junit", junitOut],
+        ["--html", htmlOut, "--sarif", sarifOut],
+        ["--junit", junitOut, "--sarif", sarifOut]
+      ]) {
+        if (x && y && sameFile(x, y)) {
+          fail(`${xName} and ${yName} outputs must be different files`);
+        }
       }
       if (htmlOut) atomicWriteFile(htmlOut, diffHtml(diff, a, b, {
         baselineLabel: aPath,
@@ -1671,6 +1930,12 @@ function main(argv) {
         failOn,
         baselineLabel: aPath,
         candidateLabel: bPath
+      }));
+      if (sarifOut) atomicWriteFile(sarifOut, diffSarif(diffReport(diff, a, b), {
+        failOn,
+        baselineLabel: aPath,
+        candidateLabel: bPath,
+        toolVersion: VERSION
       }));
       if (flags.has("--github"))
         process.stdout.write(diffGithubAnnotations(diffReport(diff, a, b), {
@@ -1686,9 +1951,10 @@ function main(argv) {
         }, null, 2));
       else if (flags.has("--json")) console.log(JSON.stringify(diffReport(diff, a, b), null, 2));
       else if (firstOnly) process.stdout.write(formatFirstDivergence(diff, a, b, aPath, bPath));
-      else if (flags.has("--md") || !htmlOut && !junitOut) process.stdout.write(diffMarkdown(diff, aPath, bPath));
+      else if (flags.has("--md") || !htmlOut && !junitOut && !sarifOut) process.stdout.write(diffMarkdown(diff, aPath, bPath));
       if (htmlOut) console.error(`HTML report written to ${htmlOut}`);
       if (junitOut) console.error(`JUnit report written to ${junitOut}`);
+      if (sarifOut) console.error(`SARIF report written to ${sarifOut}`);
       const bad = failOn === "never" ? false : failOn === "warn" ? diff.verdict !== "identical" : diff.verdict === "fatal-drift";
       process.exit(bad ? 1 : 0);
     } else if (cmd === "inspect") {
@@ -1767,14 +2033,24 @@ function main(argv) {
       const rows = matrixReport(baseline, candidates.map(({ label: label2, trace }) => ({ label: label2, trace })));
       const matrixHtmlOut = flag("--html");
       const matrixJunitOut = flag("--junit");
+      const matrixSarifOut = flag("--sarif");
       if (matrixHtmlOut && (sameFile(matrixHtmlOut, basePath) || candidates.some((c) => sameFile(matrixHtmlOut, c.path)))) {
         fail("--html output must not overwrite an input trace");
       }
       if (matrixJunitOut && (sameFile(matrixJunitOut, basePath) || candidates.some((c) => sameFile(matrixJunitOut, c.path)))) {
         fail("--junit output must not overwrite an input trace");
       }
-      if (matrixHtmlOut && matrixJunitOut && sameFile(matrixHtmlOut, matrixJunitOut)) {
-        fail("--html and --junit outputs must be different files");
+      if (matrixSarifOut && (sameFile(matrixSarifOut, basePath) || candidates.some((c) => sameFile(matrixSarifOut, c.path)))) {
+        fail("--sarif output must not overwrite an input trace");
+      }
+      for (const [xName, x, yName, y] of [
+        ["--html", matrixHtmlOut, "--junit", matrixJunitOut],
+        ["--html", matrixHtmlOut, "--sarif", matrixSarifOut],
+        ["--junit", matrixJunitOut, "--sarif", matrixSarifOut]
+      ]) {
+        if (x && y && sameFile(x, y)) {
+          fail(`${xName} and ${yName} outputs must be different files`);
+        }
       }
       if (matrixHtmlOut) {
         atomicWriteFile(matrixHtmlOut, matrixHtml(rows, basePath));
@@ -1788,6 +2064,15 @@ function main(argv) {
         }));
         console.error(`JUnit report written to ${matrixJunitOut}`);
       }
+      if (matrixSarifOut) {
+        atomicWriteFile(matrixSarifOut, matrixSarif(rows, {
+          failOn,
+          baselineLabel: basePath,
+          candidateLabels: Object.fromEntries(candidates.map((c) => [c.label, c.path])),
+          toolVersion: VERSION
+        }));
+        console.error(`SARIF report written to ${matrixSarifOut}`);
+      }
       if (flags.has("--json")) console.log(JSON.stringify(rows, null, 2));
       else if (flags.has("--github"))
         process.stdout.write(matrixGithubAnnotations(rows, {
@@ -1795,7 +2080,7 @@ function main(argv) {
           baselineLabel: basePath,
           candidateLabels: Object.fromEntries(candidates.map((c) => [c.label, c.path]))
         }));
-      else if (!matrixHtmlOut && !matrixJunitOut) process.stdout.write(matrixMarkdown(rows, basePath));
+      else if (!matrixHtmlOut && !matrixJunitOut && !matrixSarifOut) process.stdout.write(matrixMarkdown(rows, basePath));
       const bad = failOn === "warn" ? rows.some((r) => r.verdict !== "identical") : failOn === "fatal" ? rows.some((r) => r.verdict === "fatal-drift") : false;
       process.exit(bad ? 1 : 0);
     } else if (cmd === "export-otel") {
