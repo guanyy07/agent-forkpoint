@@ -57,9 +57,22 @@ listed here is internal and may change in any release.
 - `diffMarkdown`, `diffHtml(diff, a, b, opts?)` — output *content* may
   improve in minor releases; both always escape cassette-controlled
   text, `diffHtml` is always a single self-contained file (no external
-  assets, CSP `default-src 'none'`) and re-redacts displayed details.
-  `DiffHtmlOptions`: `title`, `baselineLabel`, `candidateLabel`,
-  `maxRows`, `theme`.
+  assets, CSP `default-src 'none'`), re-redacts displayed details, and
+  stays readable with JS disabled (filters/search/jump-to-first-fork
+  are progressive enhancement). `DiffHtmlOptions`: `title`,
+  `baselineLabel`, `candidateLabel`, `maxRows`, `theme`, `writeTools`
+  (additive in 0.5.0; drives the write-operation filter/badge).
+- `diffJunit(report, opts?)` (additive in 0.5.0) — JUnit XML projection
+  of the frozen `diffReport` shape, never a second verdict computation.
+  `DiffJunitOptions`: `failOn` (`"fatal" | "warn" | "never"`, default
+  `"fatal"`, same semantics as CLI `--fail-on`), `suiteName`,
+  `baselineLabel`, `candidateLabel`. Contract: one entry = one
+  testcase, stable name/classname (no step/timestamp/hash); drift
+  at/above `failOn` is a `<failure>`, drift below it a passing testcase
+  with `<system-out>` detail (never `<skipped>`), so failures exist
+  exactly when the CLI gate exits 1; `errors`/`skipped` are 0, `time`
+  is 0, counts are derived from the emitted nodes, XML-1.0-illegal
+  characters become U+FFFD, and no request/response bodies appear.
 - `diffReport(diff, a, b)` — JSON-serializable verdict + inspections +
   entries (no request/response bodies). **Shape frozen**: top-level
   keys are exactly `verdict / firstFork / summary / tokenDeltaPct /
@@ -86,6 +99,9 @@ listed here is internal and may change in any release.
   rename; symlinks and permission bits preserved) so an interrupted
   run never leaves a half-written baseline.
   `diff --json|--write-tools a,b` (`--json`+`--md` is a usage error),
+  `diff --junit out.xml` (atomic write, refuses to overwrite an input
+  trace or share the `--html` path; alone it suppresses the Markdown
+  stdout like `--html` does),
   `inspect --json`, `matrix --html out.html` (refuses to overwrite any
   input trace; duplicate labels rejected),
   `export-otel <trace> [--service name] [--out file]` (OTLP/JSON spans
@@ -143,7 +159,8 @@ listed here is internal and may change in any release.
   before any live call instead of fingerprint-colliding.
 - `matrixHtml` is interactive like `diffHtml` (search, click-to-sort,
   theme toggle, verdict counts) under the same self-contained/CSP rules;
-  `diffHtml` gains expand/collapse-all-details.
+  `diffHtml` gains expand/collapse-all-details, write-operation and
+  fork-state filters, and jump-to-first-fork.
 
 ## Deprecation policy
 

@@ -89,6 +89,7 @@ writeTrace("traces/candidate.jsonl", ci.trace());
 npx forkpoint fork traces/baseline.jsonl traces/candidate.jsonl   # first divergence, one screen
 npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --md --fail-on fatal
 npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --html report.html
+npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --junit junit.xml   # GitLab/Jenkins test report
 npx forkpoint inspect traces/baseline.jsonl
 npx forkpoint verify traces/baseline.jsonl     # pre-commit secret scan
 npx forkpoint accept traces/candidate.jsonl traces/baseline.jsonl
@@ -135,7 +136,7 @@ asserting the report contract as it goes:
 ```text
 🔀 **First fork at step 2**: `mcp:write_file` — arg-drift (differs at `path`) [FATAL]
 Verdict: **fatal-drift** · same 2 · arg-drift 1 · output-drift 0 · added 0 · removed 0
-HTML report: demo-report.html (9.4 KiB, self-contained)
+HTML report: demo-report.html (16.2 KiB, self-contained)
 ```
 
 ## HTML report
@@ -144,19 +145,59 @@ HTML report: demo-report.html (9.4 KiB, self-contained)
 `matrixHtml()` programmatically) emits **one self-contained file** —
 no CDN, no external assets, works from `file://` and as a CI artifact:
 verdict banner with first-fork callout, stat cards (drift counts,
-token Δ, candidate errors), search + status/severity filters,
-hide-same, collapse-downstream-cascade, expandable redacted
-request/response per drifted step, light/dark (system preference +
-toggle), keyboard navigation (`/` search, `j`/`k` rows, `Enter`
-expand), mobile-readable, print-friendly. Cassette-controlled text is
-HTML-escaped, details are re-redacted before display, and a CSP meta
-(`default-src 'none'`) forbids loading anything external.
+token Δ, candidate errors), text search over tool names and differing
+paths, status / severity / write-operation / fork-state filters
+(first fork only, downstream cascade, all drift, same), a
+jump-to-first-fork control, hide-same, collapse-downstream-cascade,
+expandable redacted request/response per drifted step, write-step
+badges, light/dark (system preference + toggle), keyboard navigation
+(`/` search, `j`/`k` rows, `Enter` expand, `f` jump to first fork),
+mobile-readable, print-friendly, and fully readable with JavaScript
+disabled (filters are progressive enhancement). Cassette-controlled
+text is HTML-escaped, details are re-redacted before display, and a
+CSP meta (`default-src 'none'`) forbids loading anything external.
+
+## JUnit XML for GitLab / Jenkins
+
+`forkpoint diff a.jsonl b.jsonl --junit junit.xml` (library:
+`diffJunit(diffReport(diff, a, b), { failOn })`) projects the same
+frozen diff report into JUnit XML for CI test-report UIs: one diff
+entry = one testcase with a stable name/classname (tool/model label,
+no step numbers or timestamps, so history and flaky detection keep
+working — the step number is in the failure message). Gate semantics
+mirror the exit code exactly: drift at/above `--fail-on` is a
+`<failure>`, drift below the gate is a *passing* testcase annotated
+in `<system-out>` (not `<skipped>` — the step was compared), so
+`failures > 0` exactly when the command exits 1. No request/response
+bodies are included. `matrix --junit` is not implemented yet; the
+deterministic gate is `diff`.
+
+GitLab CI:
+
+```yaml
+test:
+  script:
+    - npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --junit junit.xml --fail-on fatal
+  artifacts:
+    when: always        # upload even when the gate exits 1
+    reports:
+      junit: junit.xml
+```
+
+Jenkins (declarative pipeline):
+
+```groovy
+post {
+  always { junit 'junit.xml' }   // after: sh 'npx forkpoint diff ... --junit junit.xml'
+}
+```
 
 ## Programmatic API beyond record/replay
 
 Everything the CLI does is importable (see [docs/API.md](docs/API.md)
 for stability): `diffTraces` / `diffMarkdown` / `diffHtml` /
-`diffReport` (JSON report), `inspectTrace` (aggregate stats),
+`diffReport` (JSON report) / `diffJunit` (JUnit XML projection of the
+report), `inspectTrace` (aggregate stats),
 `verifyTrace` / `verifyTraceText` (secret-shape + secret-key scan),
 `matrixReport` / `matrixMarkdown` / `matrixHtml`, plus adapters
 `recorder.wrapTool(name, fn)` / `recorder.wrapLlm(fn)` for non-MCP

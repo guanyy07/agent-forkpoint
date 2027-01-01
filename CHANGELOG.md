@@ -5,6 +5,32 @@
 Post-0.4.0 work (Roadmap Phase 6 hardening and the inspect/verify/report
 APIs below) ships in 0.5.0; the published 0.4.0 predates it.
 
+- JUnit XML reporter: `forkpoint diff <a> <b> --junit <out.xml>`
+  (library: `diffJunit(diffReport(...), { failOn, suiteName,
+  baselineLabel, candidateLabel })`) for GitLab/Jenkins test-report
+  UIs. A projection of the frozen `diffReport`, not a second verdict:
+  one entry = one testcase with stable name/classname (step number in
+  the failure message only); drift at/above `--fail-on` is a
+  `<failure>`, drift below the gate a passing testcase annotated in
+  `<system-out>` (never `<skipped>` — the step was compared), so
+  failures exist exactly when the CLI exits 1. XML-1.0-illegal
+  characters (controls, lone surrogates, U+FFFE/U+FFFF) become U+FFFD
+  instead of making parsers reject the file; no CDATA, attributes are
+  single-line, over-long fields truncate by code points with a visible
+  marker, counts derive from the emitted nodes, `time="0"`. Atomic
+  write; refuses to overwrite an input trace or share the `--html`
+  path. `matrix --junit` deliberately not yet (matrix is warn-only
+  sampling; `diff` is the gate).
+- HTML report filters deepened: write-operation filter + write badges
+  (built-in name hints plus declared `--write-tools`, either side of a
+  fork counts), fork-state filter (first fork / downstream cascade /
+  all drift / same), jump-to-first-fork control (anchor + `f` key,
+  clears filters so the fork row is reachable), empty-filter state,
+  and a `<noscript>` note — the report stays fully readable without
+  JS. Search index now also covers write/fork-state tokens.
+  `DiffHtmlOptions.writeTools` added; CLI passes `--write-tools`
+  through. 149 tests.
+
 - Docs: `docs/index.html` (GitHub Pages) expanded from a landing page
   into single-page documentation — anchored Quickstart (record →
   frozen-tools → fork/diff, with strict-replay vs frozen-tools gate

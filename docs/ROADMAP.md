@@ -207,6 +207,11 @@ Goal: let others extend capture without forking core.
       ✅ (2027-01-01: docs/index.html expanded from landing page to
       single-page docs with anchored sections; static, no external
       assets, served by GitHub Pages from docs/)
+- [x] JUnit XML reporter (`diff --junit`, `diffJunit` over the frozen
+      diffReport; fail-on gate == exit code, below-gate drift in
+      system-out, never skipped) for GitLab/Jenkins, and HTML report
+      write-operation/fork-state filters + jump-to-first-fork.
+      `matrix --junit` left for later (warn-only sampling, not the gate).
 - [ ] Real-user evidence: ≥3 external repos using the Action, issues
       triaged, at least one roadmap item reprioritized by user feedback.
 - Acceptance: v1.0 tag + GitHub Release + npm `latest`, owner-approved.

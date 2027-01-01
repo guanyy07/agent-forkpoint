@@ -85,6 +85,7 @@ writeTrace("traces/candidate.jsonl", ci.trace());</code></pre>
 <pre><code>npx forkpoint fork traces/baseline.jsonl traces/candidate.jsonl   # first divergence, one screen
 npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --md --fail-on fatal
 npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --html report.html
+npx forkpoint diff traces/baseline.jsonl traces/candidate.jsonl --junit junit.xml   # GitLab/Jenkins test report; failures = drift at/above --fail-on
 npx forkpoint inspect traces/baseline.jsonl
 npx forkpoint verify traces/baseline.jsonl     # pre-commit secret scan
 npx forkpoint accept traces/candidate.jsonl traces/baseline.jsonl</code></pre>
@@ -183,7 +184,7 @@ forkpoint migrate traces/baseline.jsonl traces/baseline-v2.jsonl   # or write to
 <details><summary>Are secrets safe to commit in a cassette?</summary>
 <p>Redaction happens before storage, with stable distinguishing placeholders (<code>[REDACTED:&lt;hash8&gt;]</code>) so diffs can still tell two different tokens apart, and <code>forkpoint verify</code> scans cassettes before you commit them. But pattern-based redaction cannot catch a bare high-entropy string under an innocent key name — treat cassettes as code: review before committing, run <code>verify</code> in CI. Details and limits: <a href="https://github.com/guanyy07/agent-forkpoint/blob/main/docs/SECURITY.md">docs/SECURITY.md</a>.</p></details>
 <details><summary>Python support? A dashboard? An LLM judge?</summary>
-<p>No, no, and no — by design, at least for now. It is a Node/TypeScript library + CLI with zero runtime dependencies and local JSONL cassettes. The cassette format itself is language-neutral, so other SDKs stay possible if demand proves out. For a human-readable view there is a self-contained HTML diff report (<code>diff --html report.html</code>): one file, no external assets, works from <code>file://</code> and as a CI artifact.</p></details>
+<p>No, no, and no — by design, at least for now. It is a Node/TypeScript library + CLI with zero runtime dependencies and local JSONL cassettes. The cassette format itself is language-neutral, so other SDKs stay possible if demand proves out. For a human-readable view there is a self-contained HTML diff report (<code>diff --html report.html</code>): one file, no external assets, works from <code>file://</code> and as a CI artifact, with search plus severity/write-operation/fork-state filters and a jump-to-first-fork control (readable without JS too). For GitLab/Jenkins test-report UIs, <code>diff --junit junit.xml</code> emits JUnit XML whose failures match the <code>--fail-on</code> exit-code gate exactly.</p></details>
 <details><summary>My agent makes parallel tool calls. Will replay misalign?</summary>
 <p>Events carry start order and completion order separately, and replay matches exact occurrence, so shuffled completion changes nothing. The remaining gap is initiation jitter between identical concurrent calls without identity: pass the model's own tool-call id via <code>recorder.scope(turnId, fn, { parallel: true })</code> and <code>callId</code> to pin identity. See “Concurrency” in the <a href="https://github.com/guanyy07/agent-forkpoint#concurrency">README</a>.</p></details>
 <details><summary>How do I update the baseline when a change is intended?</summary>
