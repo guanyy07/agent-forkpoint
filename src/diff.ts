@@ -61,21 +61,27 @@ function semanticResponse(response: unknown): unknown {
     };
   }
   if (payload && typeof payload === "object" && ("chunks" in payload || "rawText" in payload)) {
-    const { chunks: _c, chunkDelaysMs: _d, usage: _u, ...rest } = payload;
+    const { chunks: _c, chunkDelaysMs: _d, usage: _u, usageMetadata: _um, ...rest } = payload;
     return { status: r["status"], payload: rest };
   }
   // wrapFetch non-streaming shape {status, headers, payload}: headers
   // (request ids, rate-limit counters) are transport noise, not drift.
   if (typeof r["status"] === "number" && "payload" in r) {
     const p = r["payload"];
-    const cleanPayload = p !== null && typeof p === "object" && "usage" in (p as Record<string, unknown>)
-      ? { ...(p as Record<string, unknown>), usage: undefined }
+    const cleanPayload = p !== null && typeof p === "object" &&
+        ("usage" in (p as Record<string, unknown>) || "usageMetadata" in (p as Record<string, unknown>))
+      ? { ...(p as Record<string, unknown>), usage: undefined, usageMetadata: undefined }
       : p;
     return { status: r["status"], payload: cleanPayload };
   }
   // Token usage is reported separately (tokenDeltaPct / matrix); a pure
-  // usage change is cost drift, not trajectory drift.
-  if ("usage" in r) return { ...r, usage: undefined };
+  // usage change is cost drift, not trajectory drift. Gemini spells it
+  // usageMetadata — stripping only `usage` made a token-count-only
+  // change in a generateContent response read as output-drift while
+  // every other provider's identical change stayed identical.
+  if ("usage" in r || "usageMetadata" in r) {
+    return { ...r, usage: undefined, usageMetadata: undefined };
+  }
   return response;
 }
 

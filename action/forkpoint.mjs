@@ -447,15 +447,17 @@ function semanticResponse(response) {
     };
   }
   if (payload && typeof payload === "object" && ("chunks" in payload || "rawText" in payload)) {
-    const { chunks: _c, chunkDelaysMs: _d, usage: _u, ...rest } = payload;
+    const { chunks: _c, chunkDelaysMs: _d, usage: _u, usageMetadata: _um, ...rest } = payload;
     return { status: r["status"], payload: rest };
   }
   if (typeof r["status"] === "number" && "payload" in r) {
     const p = r["payload"];
-    const cleanPayload = p !== null && typeof p === "object" && "usage" in p ? { ...p, usage: void 0 } : p;
+    const cleanPayload = p !== null && typeof p === "object" && ("usage" in p || "usageMetadata" in p) ? { ...p, usage: void 0, usageMetadata: void 0 } : p;
     return { status: r["status"], payload: cleanPayload };
   }
-  if ("usage" in r) return { ...r, usage: void 0 };
+  if ("usage" in r || "usageMetadata" in r) {
+    return { ...r, usage: void 0, usageMetadata: void 0 };
+  }
   return response;
 }
 function alignLegacyToolCalls(semA, semB) {

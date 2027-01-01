@@ -776,13 +776,37 @@ export class FlightRecorder {
 function usageOf(response: unknown): { usage?: { inputTokens?: number; outputTokens?: number } } {
   const r = response as {
     usage?: Record<string, number>;
-    payload?: { usage?: Record<string, number>; sse?: { usage?: Record<string, number> } };
+    usageMetadata?: Record<string, number>;
+    payload?: {
+      usage?: Record<string, number>;
+      usageMetadata?: Record<string, number>;
+      sse?: { usage?: Record<string, number> };
+    };
   } | null;
+  // Only counts parseTrace accepts on read-back: a malformed provider
+  // value (string, float, negative) must drop out here instead of
+  // landing in the cassette and making it unreadable.
+  const count = (v: number | undefined): number | undefined =>
+    v !== undefined && Number.isSafeInteger(v) && v >= 0 ? v : undefined;
   const u = r?.usage ?? r?.payload?.usage ?? r?.payload?.sse?.usage;
-  if (!u) return {};
-  const input = u["prompt_tokens"] ?? u["input_tokens"];
-  const output = u["completion_tokens"] ?? u["output_tokens"];
-  return { usage: { ...(input !== undefined ? { inputTokens: input } : {}), ...(output !== undefined ? { outputTokens: output } : {}) } };
+  if (u) {
+    const input = count(u["prompt_tokens"] ?? u["input_tokens"]);
+    const output = count(u["completion_tokens"] ?? u["output_tokens"]);
+    return { usage: { ...(input !== undefined ? { inputTokens: input } : {}), ...(output !== undefined ? { outputTokens: output } : {}) } };
+  }
+  // Non-streaming Gemini reports usageMetadata, not usage — the SSE
+  // aggregate already maps it (aggregateSSE), but a plain
+  // generateContent response reached here unmapped and its token cost
+  // silently vanished from inspect/matrix/tokenDeltaPct.
+  const meta = r?.usageMetadata ?? r?.payload?.usageMetadata;
+  if (meta && typeof meta === "object") {
+    const input = count(meta["promptTokenCount"]);
+    const output = count(meta["candidatesTokenCount"]);
+    if (input !== undefined || output !== undefined) {
+      return { usage: { ...(input !== undefined ? { inputTokens: input } : {}), ...(output !== undefined ? { outputTokens: output } : {}) } };
+    }
+  }
+  return {};
 }
 
 type FetchFn = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;

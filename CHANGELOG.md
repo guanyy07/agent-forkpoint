@@ -5,6 +5,26 @@
 Post-0.4.0 work (Roadmap Phase 6 hardening and the inspect/verify/report
 APIs below) ships in 0.5.0; the published 0.4.0 predates it.
 
+- Non-streaming Gemini (`generateContent`) token usage is no longer
+  dropped or misread as drift: it reports `usageMetadata`
+  (`promptTokenCount`/`candidatesTokenCount`), not `usage`, and only
+  the streaming aggregate mapped it — a plain `generateContent`
+  recording carried no event `usage` at all (inspect/matrix/
+  `tokenDeltaPct` silently showed no token cost), while diff's
+  semantic compare stripped `usage` but not `usageMetadata`, so a
+  token-count-only change read as **output-drift** where every other
+  provider's identical change stayed identical. Both paths now treat
+  `usageMetadata` like `usage` (recorded as
+  `inputTokens`/`outputTokens`; excluded from trajectory compare,
+  reported via token delta), for `wrapFetch` payloads and direct
+  `recorder.llm()` responses alike. Malformed usage counts (strings,
+  floats, negatives) are now dropped at record time instead of
+  landing in the cassette, where `parseTrace` would reject the whole
+  file on read-back. Compatibility: cassettes recorded before this
+  fix diff clean against fresh ones (the strip applies to both
+  sides), but their Gemini events still carry no token usage —
+  re-record baselines if token accounting matters. 176 tests.
+
 - MCP tool arguments/results are no longer noise-stripped as if they
   were LLM envelopes: a top-level `id`/`timestamp`/`request_id`/… (or
   `__`-prefixed) key in tool args was dropped before fingerprinting

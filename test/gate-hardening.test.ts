@@ -200,6 +200,54 @@ test("diff: Gemini stream text/tool-call drift is output-drift, not identical", 
     "same Gemini stream stays identical (no false drift)");
 });
 
+test("non-streaming Gemini: usageMetadata recorded; usage-only change is not output-drift", async () => {
+  const record = async (text: string, promptTokens: number, candTokens: number) => {
+    const rec = new FlightRecorder({ mode: "record" });
+    const res = await wrapFetch(rec, (async () => new Response(JSON.stringify({
+      candidates: [{ content: { parts: [{ text }], role: "model" }, finishReason: "STOP" }],
+      usageMetadata: {
+        promptTokenCount: promptTokens, candidatesTokenCount: candTokens,
+        totalTokenCount: promptTokens + candTokens,
+      },
+    }), { status: 200, headers: { "content-type": "application/json" } })) as never)(
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-x:generateContent",
+      { method: "POST", body: JSON.stringify({ contents: [{ parts: [{ text: "hi" }] }] }) });
+    await res.text();
+    return rec.trace();
+  };
+  const a = await record("hello", 10, 3);
+  assert.deepEqual(a.events[0]!.usage, { inputTokens: 10, outputTokens: 3 },
+    "generateContent token cost must not silently vanish");
+  const usageOnly = diffTraces(a, await record("hello", 10, 99));
+  assert.equal(usageOnly.verdict, "identical",
+    "pure token-count change is cost drift, not trajectory drift (as for usage)");
+  assert.ok(usageOnly.tokenDeltaPct !== null && usageOnly.tokenDeltaPct > 0,
+    "token delta is reported from the recorded usage");
+  assert.equal(diffTraces(a, await record("goodbye", 10, 3)).entries[0]!.status, "output-drift",
+    "real content change still drifts");
+});
+
+test("direct llm() Gemini-shaped response: usageMetadata mapped, malformed counts dropped", async () => {
+  const record = async (usageMetadata: unknown) => {
+    const rec = new FlightRecorder({ mode: "record" });
+    await rec.llm({ model: "gemini-x", contents: [] }, async () => ({
+      candidates: [{ content: { parts: [{ text: "hello" }] }, finishReason: "STOP" }],
+      usageMetadata,
+    }));
+    return rec.trace();
+  };
+  const a = await record({ promptTokenCount: 10, candidatesTokenCount: 3, totalTokenCount: 13 });
+  assert.deepEqual(a.events[0]!.usage, { inputTokens: 10, outputTokens: 3 });
+  assert.equal(
+    diffTraces(a, await record({ promptTokenCount: 10, candidatesTokenCount: 99 })).verdict,
+    "identical", "usageMetadata-only change is not output-drift");
+  // Malformed provider counts must not land in the cassette, where
+  // parseTrace would reject the whole file on read-back.
+  const bad = await record({ promptTokenCount: "10", candidatesTokenCount: 2.5 });
+  assert.equal(bad.events[0]!.usage, undefined);
+  assert.doesNotThrow(() => parseTrace(serializeTrace(bad)));
+});
+
 function streamedTrace(toolCalls: unknown, extra: Record<string, unknown> = {}): Trace {
   return trace([ev({
     response: {
