@@ -532,7 +532,9 @@ re-exporting the same cassette is idempotent. Library: `traceToOtlp`.
   Aggregation covers the four recorded endpoint families — OpenAI Chat
   Completions, OpenAI Responses, Anthropic Messages and Gemini
   `streamGenerateContent` (text, refusal, tool calls, finish reason,
-  token usage; reasoning/thought deltas excluded). Gemini/Responses
+  token usage; reasoning/thought deltas excluded from content, but
+  Gemini `thoughtsTokenCount` still counts toward output tokens, as
+  `candidatesTokenCount` excludes thinking tokens). Gemini/Responses
   cassettes recorded before that coverage landed carry an empty stream
   aggregate, so diffing one against a fresh recording flags
   output-drift instead of proving identity — re-record those baselines.

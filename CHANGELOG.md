@@ -5,6 +5,25 @@
 Post-0.4.0 work (Roadmap Phase 6 hardening and the inspect/verify/report
 APIs below) ships in 0.5.0; the published 0.4.0 predates it.
 
+- Gemini thinking tokens are no longer dropped from token accounting:
+  `usageMetadata.candidatesTokenCount` excludes thinking tokens
+  (Google defines `totalTokenCount` = prompt + candidates +
+  toolUsePrompt + thoughts), but both the streaming aggregate and the
+  non-streaming mapping recorded output as candidates alone — for a
+  thinking model the dominant output cost silently vanished from
+  inspect/matrix/`tokenDeltaPct`, and a thoughts-only change showed
+  no token delta at all. Output is now candidates + thoughts (as
+  OpenAI/Anthropic `output_tokens` already include reasoning) and
+  input is prompt + `toolUsePromptTokenCount` (tool results fed back
+  to the model); `cachedContentTokenCount` is a subset of
+  `promptTokenCount` and is not added again. A later stream chunk
+  omitting a cumulative field no longer resets it, and malformed
+  components drop out instead of poisoning the sum. Cassettes
+  recorded before this fix under-report Gemini token usage in their
+  event `usage` — re-record baselines if token accounting matters;
+  trajectory diff is unaffected (usage was already excluded from
+  compare). 177 tests.
+
 - Non-streaming Gemini (`generateContent`) token usage is no longer
   dropped or misread as drift: it reports `usageMetadata`
   (`promptTokenCount`/`candidatesTokenCount`), not `usage`, and only

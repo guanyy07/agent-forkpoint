@@ -248,6 +248,56 @@ test("direct llm() Gemini-shaped response: usageMetadata mapped, malformed count
   assert.doesNotThrow(() => parseTrace(serializeTrace(bad)));
 });
 
+test("Gemini usageMetadata: thoughts count as output, toolUsePrompt as input, cached not double-counted", async () => {
+  // Google defines totalTokenCount = prompt + candidates +
+  // toolUsePrompt + thoughts; candidatesTokenCount excludes thinking
+  // tokens, so mapping output=candidates alone silently dropped the
+  // (often dominant) thinking cost from inspect/matrix/tokenDeltaPct.
+  // cachedContentTokenCount is a subset of promptTokenCount.
+  const meta = {
+    promptTokenCount: 10, cachedContentTokenCount: 4,
+    candidatesTokenCount: 3, thoughtsTokenCount: 40,
+    toolUsePromptTokenCount: 5, totalTokenCount: 58,
+  };
+  const agg = aggregateSSE(sse([
+    { ...geminiChunk([{ text: "hi" }], { finishReason: "STOP" }), usageMetadata: meta },
+  ]));
+  assert.deepEqual(agg.usage, { input_tokens: 15, output_tokens: 43 },
+    "streaming aggregate: input=prompt+toolUsePrompt, output=candidates+thoughts");
+
+  // A later chunk omitting a cumulative field must not reset it.
+  const partial = aggregateSSE(sse([
+    { ...geminiChunk([{ text: "h" }]), usageMetadata: meta },
+    { ...geminiChunk([{ text: "i" }], { finishReason: "STOP" }),
+      usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 6 } },
+  ]));
+  assert.deepEqual(partial.usage, { input_tokens: 15, output_tokens: 46 });
+
+  // Malformed components drop out instead of poisoning the sum.
+  const malformed = aggregateSSE(sse([
+    { ...geminiChunk([{ text: "hi" }]),
+      usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 3, thoughtsTokenCount: -40 } },
+  ]));
+  assert.deepEqual(malformed.usage, { input_tokens: 10, output_tokens: 3 });
+
+  const record = async (usageMetadata: unknown) => {
+    const rec = new FlightRecorder({ mode: "record" });
+    await rec.llm({ model: "gemini-x", contents: [] }, async () => ({
+      candidates: [{ content: { parts: [{ text: "hello" }] }, finishReason: "STOP" }],
+      usageMetadata,
+    }));
+    return rec.trace();
+  };
+  const a = await record(meta);
+  assert.deepEqual(a.events[0]!.usage, { inputTokens: 15, outputTokens: 43 },
+    "non-streaming event usage uses the same mapping");
+  const thoughtsOnly = diffTraces(a, await record({ ...meta, thoughtsTokenCount: 400 }));
+  assert.equal(thoughtsOnly.verdict, "identical",
+    "thinking-token change is cost drift, not trajectory drift");
+  assert.ok(thoughtsOnly.tokenDeltaPct !== null && thoughtsOnly.tokenDeltaPct > 0,
+    "token delta sees the thoughts change");
+});
+
 function streamedTrace(toolCalls: unknown, extra: Record<string, unknown> = {}): Trace {
   return trace([ev({
     response: {

@@ -263,6 +263,13 @@ export function aggregateSSE(text: string): SseAggregate {
   let chunks = 0;
   let finishReason: string | undefined;
   let usage: Record<string, number> | undefined;
+  // Gemini usageMetadata components, last-seen per field: a later chunk
+  // that omits a field does not reset it to zero (fields are cumulative
+  // totals, absent ≠ 0), so output/input are sums of last-seen values.
+  let geminiPrompt: number | undefined;
+  let geminiCandidates: number | undefined;
+  let geminiThoughts: number | undefined;
+  let geminiToolUsePrompt: number | undefined;
   let error: string | undefined;
   const toolCalls: SseToolCall[] = [];
   const byIndex = new Map<string, SseToolCall>();
@@ -343,9 +350,28 @@ export function aggregateSSE(text: string): SseAggregate {
       if (usageMeta && typeof usageMeta === "object") {
         // Map to the input_tokens/output_tokens keys usage accounting
         // reads; promptTokenCount alone would silently drop token cost.
+        // Per Google's UsageMetadata definition, totalTokenCount =
+        // prompt + candidates + toolUsePrompt + thoughts:
+        // candidatesTokenCount excludes thinking tokens, so output is
+        // candidates + thoughts (as OpenAI/Anthropic output_tokens
+        // already include reasoning), and toolUsePromptTokenCount
+        // (tool results fed back to the model) is input-side.
+        // cachedContentTokenCount is a subset of promptTokenCount and
+        // must not be added again. Malformed components (non-integer,
+        // negative) are ignored rather than poisoning the sum.
+        const count = (v: unknown): number | undefined =>
+          typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : undefined;
         const mapped: Record<string, number> = {};
-        if (typeof usageMeta["promptTokenCount"] === "number") mapped["input_tokens"] = usageMeta["promptTokenCount"];
-        if (typeof usageMeta["candidatesTokenCount"] === "number") mapped["output_tokens"] = usageMeta["candidatesTokenCount"];
+        geminiPrompt = count(usageMeta["promptTokenCount"]) ?? geminiPrompt;
+        geminiCandidates = count(usageMeta["candidatesTokenCount"]) ?? geminiCandidates;
+        geminiThoughts = count(usageMeta["thoughtsTokenCount"]) ?? geminiThoughts;
+        geminiToolUsePrompt = count(usageMeta["toolUsePromptTokenCount"]) ?? geminiToolUsePrompt;
+        if (geminiPrompt !== undefined || geminiToolUsePrompt !== undefined) {
+          mapped["input_tokens"] = (geminiPrompt ?? 0) + (geminiToolUsePrompt ?? 0);
+        }
+        if (geminiCandidates !== undefined || geminiThoughts !== undefined) {
+          mapped["output_tokens"] = (geminiCandidates ?? 0) + (geminiThoughts ?? 0);
+        }
         if (Object.keys(mapped).length) usage = { ...(usage ?? {}), ...mapped };
       }
       // OpenAI Responses: typed events, `delta` is a plain string.

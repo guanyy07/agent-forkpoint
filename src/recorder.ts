@@ -800,8 +800,20 @@ function usageOf(response: unknown): { usage?: { inputTokens?: number; outputTok
   // silently vanished from inspect/matrix/tokenDeltaPct.
   const meta = r?.usageMetadata ?? r?.payload?.usageMetadata;
   if (meta && typeof meta === "object") {
-    const input = count(meta["promptTokenCount"]);
-    const output = count(meta["candidatesTokenCount"]);
+    // Same mapping as aggregateSSE: totalTokenCount = prompt +
+    // candidates + toolUsePrompt + thoughts, and candidatesTokenCount
+    // excludes thinking tokens — output is candidates + thoughts,
+    // input is prompt + toolUsePrompt. cachedContentTokenCount is a
+    // subset of promptTokenCount, not an addend. Malformed components
+    // drop out individually instead of poisoning the sum.
+    const prompt = count(meta["promptTokenCount"]);
+    const toolUsePrompt = count(meta["toolUsePromptTokenCount"]);
+    const candidates = count(meta["candidatesTokenCount"]);
+    const thoughts = count(meta["thoughtsTokenCount"]);
+    const input = prompt === undefined && toolUsePrompt === undefined
+      ? undefined : count((prompt ?? 0) + (toolUsePrompt ?? 0));
+    const output = candidates === undefined && thoughts === undefined
+      ? undefined : count((candidates ?? 0) + (thoughts ?? 0));
     if (input !== undefined || output !== undefined) {
       return { usage: { ...(input !== undefined ? { inputTokens: input } : {}), ...(output !== undefined ? { outputTokens: output } : {}) } };
     }
