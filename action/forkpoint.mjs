@@ -428,7 +428,74 @@ function normalizeToolCalls(toolCalls) {
     return { ...t["name"] !== void 0 ? { name: t["name"] } : {}, arguments: args };
   });
 }
-function semanticResponse(response) {
+var CALL_ID_BLOCK_TYPES = /* @__PURE__ */ new Set([
+  "tool_use",
+  "server_tool_use",
+  "tool_result",
+  "web_search_tool_result",
+  "web_fetch_tool_result",
+  "code_execution_tool_result",
+  "bash_code_execution_tool_result",
+  "text_editor_code_execution_tool_result",
+  "tool_search_tool_result",
+  "function_call",
+  "custom_tool_call",
+  "function_call_output",
+  "custom_tool_call_output",
+  "reasoning"
+]);
+function stripProviderCallIds(value, depth = 0) {
+  if (depth > 300 || value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((v) => stripProviderCallIds(v, depth + 1));
+  const obj = value;
+  const type = typeof obj["type"] === "string" ? obj["type"] : void 0;
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === "thoughtSignature" || k === "previous_response_id") continue;
+    if (k === "signature" && type === "thinking") continue;
+    if (k === "encrypted_content" && type === "reasoning") continue;
+    if ((k === "id" || k === "call_id" || k === "tool_use_id") && type !== void 0 && CALL_ID_BLOCK_TYPES.has(type)) continue;
+    if (k === "id" && type === "message" && Array.isArray(obj["content"])) continue;
+    if (k === "tool_call_id") continue;
+    if ((k === "functionCall" || k === "functionResponse") && v !== null && typeof v === "object" && !Array.isArray(v)) {
+      const { id: _id, ...rest } = v;
+      out[k] = stripProviderCallIds(rest, depth + 1);
+      continue;
+    }
+    if (k === "tool_calls" && Array.isArray(v)) {
+      out[k] = v.map((tc) => {
+        if (tc === null || typeof tc !== "object" || Array.isArray(tc)) {
+          return stripProviderCallIds(tc, depth + 1);
+        }
+        const { id: _id, ...rest } = tc;
+        return stripProviderCallIds(rest, depth + 1);
+      });
+      continue;
+    }
+    out[k] = stripProviderCallIds(v, depth + 1);
+  }
+  return out;
+}
+var PROVIDER_ENVELOPE_KEYS = /* @__PURE__ */ new Set([
+  "id",
+  "created",
+  "created_at",
+  "completed_at",
+  "responseId",
+  "createTime",
+  "system_fingerprint"
+]);
+function stripProviderEnvelope(payload) {
+  const out = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (!PROVIDER_ENVELOPE_KEYS.has(k)) out[k] = v;
+  }
+  return stripProviderCallIds(out);
+}
+function isProviderResponseShape(r) {
+  return "choices" in r || "candidates" in r || "output" in r || r["type"] === "message" && Array.isArray(r["content"]);
+}
+function semanticResponse(response, kind) {
   if (response === null || typeof response !== "object") return response;
   const r = response;
   const payload = r["payload"];
@@ -448,17 +515,26 @@ function semanticResponse(response) {
   }
   if (payload && typeof payload === "object" && ("chunks" in payload || "rawText" in payload)) {
     const { chunks: _c, chunkDelaysMs: _d, usage: _u, usageMetadata: _um, ...rest } = payload;
-    return { status: r["status"], payload: rest };
+    return {
+      status: r["status"],
+      payload: kind === "mcp" ? rest : stripProviderEnvelope(rest)
+    };
   }
   if (typeof r["status"] === "number" && "payload" in r) {
     const p = r["payload"];
     const cleanPayload = p !== null && typeof p === "object" && ("usage" in p || "usageMetadata" in p) ? { ...p, usage: void 0, usageMetadata: void 0 } : p;
-    return { status: r["status"], payload: cleanPayload };
+    return {
+      status: r["status"],
+      payload: kind !== "mcp" && cleanPayload !== null && typeof cleanPayload === "object" && !Array.isArray(cleanPayload) ? stripProviderEnvelope(cleanPayload) : cleanPayload
+    };
   }
   if ("usage" in r || "usageMetadata" in r) {
-    return { ...r, usage: void 0, usageMetadata: void 0 };
+    const clean2 = { ...r, usage: void 0, usageMetadata: void 0 };
+    if (kind === "mcp") return clean2;
+    return isProviderResponseShape(r) ? stripProviderEnvelope(clean2) : stripProviderCallIds(clean2);
   }
-  return response;
+  if (kind !== "mcp" && isProviderResponseShape(r)) return stripProviderEnvelope(r);
+  return kind === "mcp" ? response : stripProviderCallIds(response);
 }
 function alignLegacyToolCalls(semA, semB) {
   const sseOf = (v) => v !== null && typeof v === "object" ? v["sse"] : void 0;
@@ -608,8 +684,13 @@ function diffTraces(a, b, opts = {}) {
   const entries = [];
   for (const [x, y] of pairs) {
     const ea = a.events[x], eb = b.events[y];
-    const reqSame = canonical(ea.request) === canonical(eb.request);
-    const [semA, semB] = alignLegacyToolCalls(semanticResponse(ea.response), semanticResponse(eb.response));
+    const reqA = ea.kind === "mcp" ? ea.request : stripProviderCallIds(ea.request);
+    const reqB = eb.kind === "mcp" ? eb.request : stripProviderCallIds(eb.request);
+    const reqSame = canonical(reqA) === canonical(reqB);
+    const [semA, semB] = alignLegacyToolCalls(
+      semanticResponse(ea.response, ea.kind),
+      semanticResponse(eb.response, eb.kind)
+    );
     const resSame = ea.status === eb.status && canonical(semA) === canonical(semB);
     const labelSame = label(ea) === label(eb);
     const status = !labelSame || !reqSame ? "arg-drift" : !resSame ? "output-drift" : reordered.has(x) ? "order-drift" : "same";
@@ -620,7 +701,7 @@ function diffTraces(a, b, opts = {}) {
       aIndex: x,
       bIndex: y,
       downstream: false,
-      ...status === "arg-drift" || status === "output-drift" ? { differingPaths: !labelSame ? ["tool"] : ea.status !== eb.status && reqSame ? ["status"] : differingPaths(reqSame ? semA : ea.request, reqSame ? semB : eb.request) } : {}
+      ...status === "arg-drift" || status === "output-drift" ? { differingPaths: !labelSame ? ["tool"] : ea.status !== eb.status && reqSame ? ["status"] : differingPaths(reqSame ? semA : reqA, reqSame ? semB : reqB) } : {}
     });
   }
   a.events.forEach((e, i) => {

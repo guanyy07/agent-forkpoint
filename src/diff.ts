@@ -42,7 +42,95 @@ function normalizeToolCalls(toolCalls: unknown): unknown {
   });
 }
 
-function semanticResponse(response: unknown): unknown {
+/**
+ * Provider-generated linkage ids inside an LLM request/response:
+ * assistant `tool_calls[].id`, tool-message `tool_call_id`, Anthropic
+ * `tool_use`/`tool_result` block ids, Responses item `id`/`call_id`
+ * and `previous_response_id`, Gemini `functionCall`/`functionResponse`
+ * ids and `thoughtSignature`. They are random per run — the streaming
+ * aggregate already drops them for exactly this reason — so comparing
+ * them raw makes every multi-turn tool trajectory fork on linkage
+ * alone. Stripped only in their known provider positions, and only
+ * for LLM events: an MCP result's `id` is data, not linkage.
+ */
+const CALL_ID_BLOCK_TYPES = new Set([
+  "tool_use", "server_tool_use", "tool_result",
+  "web_search_tool_result", "web_fetch_tool_result",
+  "code_execution_tool_result", "bash_code_execution_tool_result",
+  "text_editor_code_execution_tool_result", "tool_search_tool_result",
+  "function_call", "custom_tool_call",
+  "function_call_output", "custom_tool_call_output",
+  "reasoning",
+]);
+
+function stripProviderCallIds(value: unknown, depth = 0): unknown {
+  // Depth cap: canonical() refuses >256 levels right after this, so
+  // past the cap the value is returned untouched for it to reject
+  // instead of recursing into a stack overflow here.
+  if (depth > 300 || value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((v) => stripProviderCallIds(v, depth + 1));
+  const obj = value as Record<string, unknown>;
+  const type = typeof obj["type"] === "string" ? obj["type"] : undefined;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === "thoughtSignature" || k === "previous_response_id") continue;
+    if (k === "signature" && type === "thinking") continue;
+    if (k === "encrypted_content" && type === "reasoning") continue;
+    if ((k === "id" || k === "call_id" || k === "tool_use_id") &&
+        type !== undefined && CALL_ID_BLOCK_TYPES.has(type)) continue;
+    // Responses message item {type:"message", id:"msg_…", content:[…]}:
+    // the content array is what makes it a provider item rather than
+    // a user object that happens to carry type:"message" and a
+    // semantic id.
+    if (k === "id" && type === "message" && Array.isArray(obj["content"])) continue;
+    if (k === "tool_call_id") continue;
+    if ((k === "functionCall" || k === "functionResponse") &&
+        v !== null && typeof v === "object" && !Array.isArray(v)) {
+      const { id: _id, ...rest } = v as Record<string, unknown>;
+      out[k] = stripProviderCallIds(rest, depth + 1);
+      continue;
+    }
+    if (k === "tool_calls" && Array.isArray(v)) {
+      out[k] = v.map((tc) => {
+        if (tc === null || typeof tc !== "object" || Array.isArray(tc)) {
+          return stripProviderCallIds(tc, depth + 1);
+        }
+        const { id: _id, ...rest } = tc as Record<string, unknown>;
+        return stripProviderCallIds(rest, depth + 1);
+      });
+      continue;
+    }
+    out[k] = stripProviderCallIds(v, depth + 1);
+  }
+  return out;
+}
+
+/** Response-envelope fields that change every live run without the
+ * trajectory changing: provider response id, creation/completion
+ * timestamps, backend fingerprint. Model, finish/stop reason, content
+ * and tool calls are semantics and stay. */
+const PROVIDER_ENVELOPE_KEYS = new Set([
+  "id", "created", "created_at", "completed_at",
+  "responseId", "createTime", "system_fingerprint",
+]);
+
+function stripProviderEnvelope(payload: Record<string, unknown>): unknown {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (!PROVIDER_ENVELOPE_KEYS.has(k)) out[k] = v;
+  }
+  return stripProviderCallIds(out);
+}
+
+/** Direct recorder.llm() return values are arbitrary user objects;
+ * envelope keys are only noise when the shape is a provider
+ * response (a bare {id, created, text} keeps its fields). */
+function isProviderResponseShape(r: Record<string, unknown>): boolean {
+  return "choices" in r || "candidates" in r || "output" in r ||
+    (r["type"] === "message" && Array.isArray(r["content"]));
+}
+
+function semanticResponse(response: unknown, kind: TraceEvent["kind"]): unknown {
   if (response === null || typeof response !== "object") return response;
   const r = response as Record<string, unknown>;
   const payload = r["payload"] as Record<string, unknown> | undefined;
@@ -62,17 +150,28 @@ function semanticResponse(response: unknown): unknown {
   }
   if (payload && typeof payload === "object" && ("chunks" in payload || "rawText" in payload)) {
     const { chunks: _c, chunkDelaysMs: _d, usage: _u, usageMetadata: _um, ...rest } = payload;
-    return { status: r["status"], payload: rest };
+    // Non-SSE streamed body: `rest` is the provider response object
+    // itself, envelope ids and all — same noise as below.
+    return { status: r["status"],
+      payload: kind === "mcp" ? rest : stripProviderEnvelope(rest) };
   }
   // wrapFetch non-streaming shape {status, headers, payload}: headers
   // (request ids, rate-limit counters) are transport noise, not drift.
+  // The payload envelope (chatcmpl-/msg_ id, created, tool-call ids)
+  // is the same class: random per live run, so a frozen-tools
+  // candidate answering identically still forked at step 0 without
+  // stripping it. MCP payloads keep their ids — there they are data.
   if (typeof r["status"] === "number" && "payload" in r) {
     const p = r["payload"];
     const cleanPayload = p !== null && typeof p === "object" &&
         ("usage" in (p as Record<string, unknown>) || "usageMetadata" in (p as Record<string, unknown>))
       ? { ...(p as Record<string, unknown>), usage: undefined, usageMetadata: undefined }
       : p;
-    return { status: r["status"], payload: cleanPayload };
+    return { status: r["status"],
+      payload: kind !== "mcp" && cleanPayload !== null &&
+          typeof cleanPayload === "object" && !Array.isArray(cleanPayload)
+        ? stripProviderEnvelope(cleanPayload as Record<string, unknown>)
+        : cleanPayload };
   }
   // Token usage is reported separately (tokenDeltaPct / matrix); a pure
   // usage change is cost drift, not trajectory drift. Gemini spells it
@@ -80,9 +179,14 @@ function semanticResponse(response: unknown): unknown {
   // change in a generateContent response read as output-drift while
   // every other provider's identical change stayed identical.
   if ("usage" in r || "usageMetadata" in r) {
-    return { ...r, usage: undefined, usageMetadata: undefined };
+    const clean = { ...r, usage: undefined, usageMetadata: undefined };
+    if (kind === "mcp") return clean;
+    return isProviderResponseShape(r)
+      ? stripProviderEnvelope(clean)
+      : stripProviderCallIds(clean);
   }
-  return response;
+  if (kind !== "mcp" && isProviderResponseShape(r)) return stripProviderEnvelope(r);
+  return kind === "mcp" ? response : stripProviderCallIds(response);
 }
 
 /**
@@ -250,11 +354,18 @@ export function diffTraces(a: Trace, b: Trace, opts: DiffOptions = {}): TraceDif
   const entries: DiffEntry[] = [];
   for (const [x, y] of pairs) {
     const ea = a.events[x]!, eb = b.events[y]!;
-    const reqSame = canonical(ea.request) === canonical(eb.request);
+    // LLM requests echo the previous response's random call ids
+    // (tool_calls[].id / tool_call_id / tool_use_id /
+    // previous_response_id); those are linkage, not prompt drift.
+    // MCP arguments keep every id — there an id is the call itself.
+    const reqA = ea.kind === "mcp" ? ea.request : stripProviderCallIds(ea.request);
+    const reqB = eb.kind === "mcp" ? eb.request : stripProviderCallIds(eb.request);
+    const reqSame = canonical(reqA) === canonical(reqB);
     // Semantic response compare: stream chunk boundaries/timing/raw bytes
     // and replay headers are transport noise, not trajectory drift.
     // Event status (ok vs aborted vs error) IS drift.
-    const [semA, semB] = alignLegacyToolCalls(semanticResponse(ea.response), semanticResponse(eb.response));
+    const [semA, semB] = alignLegacyToolCalls(
+      semanticResponse(ea.response, ea.kind), semanticResponse(eb.response, eb.kind));
     const resSame = ea.status === eb.status && canonical(semA) === canonical(semB);
     // A paired step that changed tool/model identity is drift even when
     // args happen to match (read_file -> delete_file with same {path}).
@@ -271,7 +382,7 @@ export function diffTraces(a: Trace, b: Trace, opts: DiffOptions = {}): TraceDif
             ? ["tool"]
             : ea.status !== eb.status && reqSame
               ? ["status"]
-              : differingPaths(reqSame ? semA : ea.request, reqSame ? semB : eb.request) }
+              : differingPaths(reqSame ? semA : reqA, reqSame ? semB : reqB) }
         : {}),
     });
   }

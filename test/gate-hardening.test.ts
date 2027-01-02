@@ -227,6 +227,94 @@ test("non-streaming Gemini: usageMetadata recorded; usage-only change is not out
     "real content change still drifts");
 });
 
+test("diff: non-streaming provider envelope/call ids are noise, not output-drift", async () => {
+  // Streaming aggregation already drops random provider ids; the
+  // non-streaming path kept them, so two live recordings of the exact
+  // same answer (frozen-tools candidate vs baseline) always forked at
+  // the first LLM step on chatcmpl-/call_ ids and `created`.
+  const record = async (suffix: string, path: string) => {
+    const rec = new FlightRecorder({ mode: "record" });
+    const res = await wrapFetch(rec, (async () => new Response(JSON.stringify({
+      id: `chatcmpl-${suffix}`, object: "chat.completion", created: suffix === "a" ? 1000 : 2000,
+      model: "m1", system_fingerprint: `fp_${suffix}`,
+      choices: [{ index: 0, finish_reason: "tool_calls", message: {
+        role: "assistant", content: null,
+        tool_calls: [{ id: `call_${suffix}`, type: "function",
+          function: { name: "read_file", arguments: JSON.stringify({ path }) } }],
+      } }],
+      usage: { prompt_tokens: 10, completion_tokens: 5 },
+    }), { status: 200, headers: { "content-type": "application/json" } })) as never)(
+      "https://api.openai.com/v1/chat/completions",
+      { method: "POST", body: JSON.stringify({ model: "m1", messages: [{ role: "user", content: "go" }] }) });
+    await res.text();
+    return rec.trace();
+  };
+  const a = await record("a", "a.txt");
+  assert.equal(diffTraces(a, await record("b", "a.txt")).verdict, "identical",
+    "only envelope/call ids and created differ — same trajectory");
+  assert.equal(diffTraces(a, await record("b", "b.txt")).entries[0]!.status, "output-drift",
+    "a changed tool argument still drifts (ids stripped, semantics kept)");
+
+  // Same for the other provider envelopes: Anthropic tool_use id,
+  // Gemini responseId/functionCall id, Responses output id/call_id.
+  const shapes: Array<(suffix: string) => unknown> = [
+    (s) => ({ status: 200, payload: { id: `msg_${s}`, type: "message", role: "assistant", model: "m1",
+      stop_reason: "tool_use",
+      content: [{ type: "tool_use", id: `toolu_${s}`, name: "read_file", input: { path: "a.txt" } }] } }),
+    (s) => ({ status: 200, payload: { responseId: `resp-${s}`, createTime: `2027-01-0${s === "a" ? 1 : 2}`,
+      candidates: [{ finishReason: "STOP", content: { role: "model", parts: [
+        { functionCall: { id: `fc-${s}`, name: "read_file", args: { path: "a.txt" } },
+          thoughtSignature: `sig-${s}` }] } }] } }),
+    (s) => ({ status: 200, payload: { id: `resp_${s}`, object: "response", created_at: s === "a" ? 1 : 2,
+      status: "completed",
+      output: [{ type: "function_call", id: `fc_${s}`, call_id: `call_${s}`,
+        name: "read_file", arguments: "{\"path\":\"a.txt\"}" }] } }),
+  ];
+  for (const shape of shapes) {
+    const d = diffTraces(
+      trace([ev({ response: shape("a") })]),
+      trace([ev({ response: shape("b") })]));
+    assert.equal(d.verdict, "identical",
+      `provider ids only: ${JSON.stringify(shape("a")).slice(0, 60)}…`);
+  }
+});
+
+test("diff: follow-up request echoing provider call ids is not arg-drift; MCP ids stay semantic", () => {
+  // The next LLM request echoes the previous response's random call
+  // id (assistant tool_calls[].id + tool tool_call_id, Anthropic
+  // tool_result.tool_use_id, Responses previous_response_id). With
+  // ids compared raw, every multi-turn tool trajectory forked on
+  // linkage ids even when tool, arguments and result were identical.
+  const request = (s: string) => ({
+    url: "https://api.openai.com/v1/chat/completions", method: "POST", headers: {},
+    body: { model: "m1", previous_response_id: `resp_${s}`, messages: [
+      { role: "assistant", content: null, tool_calls: [{ id: `call_${s}`, type: "function",
+        function: { name: "read_file", arguments: "{\"path\":\"a.txt\"}" } }] },
+      { role: "tool", tool_call_id: `call_${s}`, content: "file body" },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: `toolu_${s}`, content: "ok" }] },
+    ] },
+  });
+  const response = { status: 200, payload: { choices: [
+    { message: { role: "assistant", content: "done" }, finish_reason: "stop" }] } };
+  assert.equal(
+    diffTraces(trace([ev({ request: request("a"), response })]),
+               trace([ev({ request: request("b"), response })])).verdict,
+    "identical", "only linkage ids differ");
+  const changed = request("b");
+  (changed.body.messages[1] as { content: string }).content = "different body";
+  assert.equal(
+    diffTraces(trace([ev({ request: request("a"), response })]),
+               trace([ev({ request: changed, response })])).entries[0]!.status,
+    "arg-drift", "a changed tool result still drifts");
+
+  // MCP is the opposite: a tool result's top-level id is data, and a
+  // changed id must stay drift (get_user({id}) semantics).
+  const mcp = (id: number) => ev({ kind: "mcp", tool: "get_user",
+    request: { id }, response: { id, name: "ada" } });
+  assert.equal(diffTraces(trace([mcp(1)]), trace([mcp(2)])).verdict, "drift",
+    "MCP ids are semantics, never stripped");
+});
+
 test("direct llm() Gemini-shaped response: usageMetadata mapped, malformed counts dropped", async () => {
   const record = async (usageMetadata: unknown) => {
     const rec = new FlightRecorder({ mode: "record" });
