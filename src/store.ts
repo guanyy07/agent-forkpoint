@@ -26,7 +26,7 @@ export interface ParseTraceOptions {
 }
 
 const KINDS = new Set(["llm", "mcp", "http"]);
-const STATUSES = new Set(["ok", "error", "aborted"]);
+const STATUSES = new Set(["ok", "error", "aborted", "denied"]);
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);

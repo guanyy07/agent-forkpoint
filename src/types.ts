@@ -1,6 +1,6 @@
 export type EventKind = "llm" | "mcp" | "http";
 export type Mode = "record" | "strict-replay" | "frozen-tools" | "mock-llm";
-export type EventStatus = "ok" | "error" | "aborted";
+export type EventStatus = "ok" | "error" | "aborted" | "denied";
 
 export interface TraceHeader {
   type: "header";
@@ -105,23 +105,61 @@ export interface CallOptions {
   timeoutMs?: number;
 }
 
+/** What an `onRequest` guard sees. `request` is the redacted,
+ * noise-stripped form that lands in the cassette (a deep copy) — a
+ * guard therefore cannot inspect secret values, by design; decide on
+ * structure, tool/model identity, `write`, and `matchKey`, not on
+ * credential material. `live` says whether this call would execute
+ * live (record / live side of frozen modes) or be served from the
+ * baseline; the guard runs before either, and before any baseline
+ * event is consumed. */
+export interface InterceptorRequestContext {
+  kind: EventKind;
+  tool?: string;
+  model?: string;
+  mode: Mode;
+  live: boolean;
+  /** Declared write tool (`writeTools`) or write-shaped tool name. */
+  write: boolean;
+  matchKey: string;
+  request: unknown;
+}
+
 /**
- * Experimental plugin hook (not yet stable API — see docs/API.md).
+ * The only verdicts a guard can return: pass (`void`) or deny.
+ * There is deliberately no `allow` verdict — a guard can only tighten
+ * the recorder's fail-closed semantics, never loosen them (it cannot
+ * turn a replay miss into a live call, or override another guard's
+ * deny). Returning anything else is a guard bug and denies the call.
+ */
+export type InterceptorVerdict = void | { deny: string };
+
+/**
+ * Experimental plugin hooks (not yet stable API — see docs/API.md).
+ *
  * `onEvent` observes each event after redaction, as it lands in the
  * trace (live and replayed alike): metrics, live dashboards, audit
- * sinks. It receives a copy — mutating it cannot alter the cassette —
- * and it cannot veto or transform calls: policy belongs in your agent,
- * fail-closed replay semantics are not plugin-overridable. Observer
- * errors — synchronous throws and rejected promises from async
- * observers alike — are swallowed (warned once per interceptor) so a
- * broken metrics hook can never break the agent, crash the process
- * with an unhandled rejection, or mask a completed side effect as a
- * failure. Observers are not awaited: a slow observer never delays
- * the agent, and event delivery order is dispatch order.
+ * sinks. It receives a copy — mutating it cannot alter the cassette.
+ * Observer errors — synchronous throws and rejected promises alike —
+ * are swallowed (warned once per interceptor) so a broken metrics
+ * hook can never break the agent. Observers are not awaited.
+ *
+ * `onRequest` is the opposite contract: a veto-only guard, awaited in
+ * registration order before the call executes live or is served from
+ * the baseline. Returning `{ deny: reason }`, throwing, timing out
+ * (`interceptorTimeoutMs`), or returning an invalid verdict all deny
+ * the call — a crashing guard must never silently allow a live write
+ * — and the denial is recorded as a first-class `status: "denied"`
+ * event (guard name + redacted reason) so the cassette explains the
+ * branch the agent took, and diff attributes it as a policy fork
+ * rather than model/upstream drift. The caller receives an
+ * `InterceptorDeniedError`; no live call runs and no baseline event
+ * is consumed. Guards cannot transform requests or responses.
  */
 export interface RecorderInterceptor {
   name?: string;
   onEvent?(event: Readonly<TraceEvent>): void | Promise<void>;
+  onRequest?(ctx: InterceptorRequestContext): InterceptorVerdict | Promise<InterceptorVerdict>;
 }
 
 export interface RecorderOptions {
@@ -153,6 +191,12 @@ export interface RecorderOptions {
    * client behavior.
    */
   replayStreamTiming?: boolean;
-  /** Experimental observers; see RecorderInterceptor. */
+  /** Experimental observers/guards; see RecorderInterceptor. */
   interceptors?: RecorderInterceptor[];
+  /**
+   * Per-guard `onRequest` deadline in ms (default 5000). A guard that
+   * does not settle in time denies the call: fail-closed must not
+   * become fail-hang. Late guard settlement is swallowed.
+   */
+  interceptorTimeoutMs?: number;
 }

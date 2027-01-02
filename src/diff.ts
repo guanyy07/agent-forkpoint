@@ -433,6 +433,7 @@ export type ForkAttribution =
   | "request-drift"    // LLM request changed (prompt/model/params): input moved first
   | "tool-call-drift"  // same prefix, agent chose a different tool call / arguments
   | "output-drift"     // same request, different response/status
+  | "policy-fork"      // an interceptor guard denied one side, not the other
   | "added-step" | "removed-step" | "order-drift";
 
 export interface FirstDivergence {
@@ -478,7 +479,11 @@ export function firstDivergence(diff: TraceDiff, a: Trace, b: Trace): FirstDiver
   const eb = entry.bIndex !== undefined ? b.events[entry.bIndex] : undefined;
   const kind = (eb ?? ea)?.kind;
   const attribution: ForkAttribution =
-    entry.status === "added" ? "added-step"
+    // A guard denial on exactly one side is a policy change, not the
+    // model changing its mind — naming it output-drift would send the
+    // reader hunting through prompts for a fork policy caused.
+    (ea?.status === "denied") !== (eb?.status === "denied") ? "policy-fork"
+    : entry.status === "added" ? "added-step"
     : entry.status === "removed" ? "removed-step"
     : entry.status === "order-drift" ? "order-drift"
     : entry.status === "output-drift" ? "output-drift"
@@ -501,6 +506,7 @@ const ATTRIBUTION_TEXT: Record<ForkAttribution, string> = {
   "request-drift": "the LLM request changed first (prompt / model / params) — input moved",
   "tool-call-drift": "same prefix, same tool returns — the agent changed its mind",
   "output-drift": "same request, different response — output moved",
+  "policy-fork": "an interceptor guard denied this call on one side only — policy moved, not the model",
   "added-step": "the candidate took an extra step here",
   "removed-step": "the candidate skipped this step",
   "order-drift": "steps reordered here (order can carry write-then-read semantics)",
@@ -886,7 +892,7 @@ pre{background:var(--card);border:1px solid var(--border);border-radius:6px;padd
       (downstreamCount ? `. ${downstreamCount} downstream step(s) after the fork are likely cascade — fix the fork first.` : "")
     : " — trajectories are identical. No fork point."}</div>
 <div class="stats">
-${stat("steps", diff.entries.length)}${stat("same", diff.summary.same)}${stat("arg-drift", diff.summary["arg-drift"])}${stat("output-drift", diff.summary["output-drift"])}${stat("added", diff.summary.added)}${stat("removed", diff.summary.removed)}${stat("order-drift", diff.summary["order-drift"])}${stat("tokens Δ", diff.tokenDeltaPct === null ? "—" : `${diff.tokenDeltaPct >= 0 ? "+" : ""}${diff.tokenDeltaPct}%`)}${stat("candidate tokens", report.candidate.tokens.total)}${stat("candidate errors", report.candidate.byStatus.error + report.candidate.byStatus.aborted)}
+${stat("steps", diff.entries.length)}${stat("same", diff.summary.same)}${stat("arg-drift", diff.summary["arg-drift"])}${stat("output-drift", diff.summary["output-drift"])}${stat("added", diff.summary.added)}${stat("removed", diff.summary.removed)}${stat("order-drift", diff.summary["order-drift"])}${stat("tokens Δ", diff.tokenDeltaPct === null ? "—" : `${diff.tokenDeltaPct >= 0 ? "+" : ""}${diff.tokenDeltaPct}%`)}${stat("candidate tokens", report.candidate.tokens.total)}${stat("candidate errors", report.candidate.byStatus.error + report.candidate.byStatus.aborted)}${report.candidate.byStatus.denied ? stat("candidate denied", report.candidate.byStatus.denied) : ""}
 </div>
 <noscript><p class="sub">Filters and search need JavaScript; the full report below is readable without it.</p></noscript>
 <div class="controls" role="search">

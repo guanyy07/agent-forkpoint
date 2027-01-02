@@ -166,9 +166,16 @@ Goal: from "it forked" to "this change forked it, on these models".
 
 Goal: let others extend capture without forking core.
 
-- [ ] Interceptor interface: `onRequest / onResponse / onMiss` hooks with
-      strict ordering and fail-closed semantics (a throwing plugin must
-      never silently allow a live write).
+- [x] Interceptor guard: veto-only `onRequest` hook, awaited in
+      registration order before live execution or baseline
+      consumption, fail-closed on deny/throw/timeout/invalid verdict
+      (a throwing plugin must never silently allow a live write; no
+      `allow` verdict exists). Denials record as `status: "denied"`
+      events and diff attributes them as `policy-fork`.
+      `onResponse`/`onMiss` deliberately not built: a post-hoc veto
+      cannot roll back a landed write, and a veto on an already
+      fail-closed miss has no decision to make (multi-AI review
+      2027-01-02).
 - [ ] Built-ins extracted as plugins: redaction rules, noise stripping,
       snapshot providers (Phase 3), custom matchers (e.g. semantic
       embedding match — **opt-in only**, never default fuzzy fallback).

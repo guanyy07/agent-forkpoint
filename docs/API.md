@@ -296,8 +296,19 @@ listed here is internal and may change in any release.
 
 ## Not yet stable
 
-- `RecorderOptions.interceptors` / `RecorderInterceptor.onEvent` —
-  experimental observer hook (redacted deep copies, sync and async
-  errors swallowed with one warning, observers not awaited,
-  no veto/transform). Shape may change in minor releases.
+- `RecorderOptions.interceptors` — experimental hooks. `onEvent`
+  observer (redacted deep copies, errors swallowed with one warning,
+  not awaited) and veto-only `onRequest` guard (awaited in
+  registration order before live execution or baseline consumption;
+  `{ deny: string }`, a throw, an `interceptorTimeoutMs` timeout
+  (default 5000), or any other verdict denies the call with
+  `InterceptorDeniedError` and records a `status: "denied"` event —
+  no `allow` verdict exists, guards cannot transform calls or turn a
+  replay miss live; the guard view is the redacted request, so guards
+  decide on structure/identity, not secret values; a denial is a
+  recorded step, so occurrence advances and an identical retry in
+  strict-replay misses rather than silently resyncing). Shape may
+  change in minor releases. Cassettes containing `denied` events need
+  a reader that knows the status; older readers reject them loudly
+  at parse time instead of misreading them.
 - Snapshot providers (Phase 3, evidence-gated).

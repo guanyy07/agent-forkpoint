@@ -33,7 +33,7 @@ function percentile(sorted: number[], q: number): number {
  */
 export function inspectTrace(trace: Trace): TraceInspection {
   const byKind: Record<EventKind, number> = { llm: 0, mcp: 0, http: 0 };
-  const byStatus: Record<EventStatus, number> = { ok: 0, error: 0, aborted: 0 };
+  const byStatus: Record<EventStatus, number> = { ok: 0, error: 0, aborted: 0, denied: 0 };
   const labels = new Map<string, number>();
   const durations: number[] = [];
   const groups = new Set<string>();

@@ -1,4 +1,4 @@
-export { FlightRecorder, ReplayMissError, wrapFetch, wrapMcpClient } from "./recorder.js";
+export { FlightRecorder, ReplayMissError, InterceptorDeniedError, wrapFetch, wrapMcpClient } from "./recorder.js";
 export type { McpClientLike } from "./recorder.js";
 export { diffTraces, diffMarkdown, diffHtml, diffReport, diffJunit, firstDivergence, formatFirstDivergence } from "./diff.js";
 export type { TraceDiff, DiffEntry, DiffStatus, Severity, DiffOptions, DiffHtmlOptions, DiffReport, DiffJunitOptions, FailOn, FirstDivergence, ForkAttribution } from "./diff.js";
@@ -16,6 +16,6 @@ export { captureGitFingerprint } from "./git.js";
 export type { GitFingerprint } from "./git.js";
 export { canonical, fingerprint, redactValue, stripNoise, prepare, aggregateSSE, scanSecrets, scanSecretKeys } from "./normalize.js";
 export type { SseAggregate, SseToolCall } from "./normalize.js";
-export type { Trace, TraceEvent, TraceHeader, RecorderOptions, RecorderInterceptor, CallOptions, Mode, EventKind, EventStatus } from "./types.js";
+export type { Trace, TraceEvent, TraceHeader, RecorderOptions, RecorderInterceptor, InterceptorRequestContext, InterceptorVerdict, CallOptions, Mode, EventKind, EventStatus } from "./types.js";
 export { traceToOtlp } from "./otel.js";
 export type { OtelExportOptions } from "./otel.js";

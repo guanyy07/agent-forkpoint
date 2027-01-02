@@ -5,6 +5,20 @@
 Post-0.4.0 work (Roadmap Phase 6 hardening and the inspect/verify/report
 APIs below) ships in 0.5.0; the published 0.4.0 predates it.
 
+- Interceptor guards (Roadmap Phase 5, first slice): experimental
+  `onRequest` hooks are veto-only — awaited in registration order
+  before a call executes live or consumes a baseline event, and
+  `{ deny: reason }`, a guard crash, an `interceptorTimeoutMs`
+  timeout (default 5000ms), or an invalid verdict (there is no
+  `allow` verdict) all deny the call with `InterceptorDeniedError`.
+  A denial records as a first-class `status: "denied"` event (guard
+  name, redacted reason, explicit-vs-crash distinguished) so the
+  cassette explains the agent's branch; recorded denials replay as
+  denials, and diff/first-divergence attribute a one-sided denial as
+  `policy-fork` instead of model drift. `onEvent` observers keep
+  their swallowed/unawaited contract unchanged. Older readers reject
+  cassettes containing `denied` events at parse time. 188 tests.
+
 - Gemini thinking tokens are no longer dropped from token accounting:
   `usageMetadata.candidatesTokenCount` excludes thinking tokens
   (Google defines `totalTokenCount` = prompt + candidates +

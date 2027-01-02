@@ -343,8 +343,13 @@ annotations) / `diffSarif` (SARIF 2.1.0 for code scanning),
 `matrixGithubAnnotations` / `matrixSarif`,
 plus adapters
 `recorder.wrapTool(name, fn)` / `recorder.wrapLlm(fn)` for non-MCP
-tools and experimental `interceptors: [{ onEvent }]` observers
-(redacted copies; cannot veto, transform, or break the agent).
+tools and experimental interceptors: `onEvent` observers (redacted
+copies; cannot break the agent) and veto-only `onRequest` guards
+(awaited in order before live execution or replay; `{ deny: reason }`,
+a crash, a timeout, or an invalid verdict all deny the call and record
+a `status: "denied"` event — there is no `allow` verdict, so a guard
+can only tighten fail-closed semantics, never loosen them; diff
+attributes a one-sided denial as a `policy-fork`).
 
 ## How it compares (honest version)
 

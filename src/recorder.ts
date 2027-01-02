@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { canonical, differingPaths, fingerprint, prepare, aggregateSSE, redactValue, sha256 } from "./normalize.js";
-import type { CallOptions, EventKind, Mode, RecorderInterceptor, RecorderOptions, Trace, TraceEvent, TraceHeader } from "./types.js";
+import type { CallOptions, EventKind, InterceptorRequestContext, Mode, RecorderInterceptor, RecorderOptions, Trace, TraceEvent, TraceHeader } from "./types.js";
 
 export class ReplayMissError extends Error {
   readonly kind: EventKind;
@@ -30,6 +30,33 @@ export class ReplayMissError extends Error {
     this.kind = kind;
     if (tool !== undefined) this.tool = tool;
     this.candidates = candidates;
+  }
+}
+
+/**
+ * An `onRequest` guard denied the call (or a recorded denial was
+ * replayed). `denial` distinguishes an explicit `{ deny }` verdict
+ * from a guard crash, timeout, or invalid verdict — all fail closed,
+ * but only the first is a policy decision. The live call did NOT run
+ * and no baseline event was consumed.
+ */
+export class InterceptorDeniedError extends Error {
+  readonly guard?: string;
+  readonly reason: string;
+  readonly denial: "explicit" | "crash" | "timeout" | "invalid" | "recorded";
+  constructor(opts: {
+    guard?: string | undefined; reason: string;
+    denial: InterceptorDeniedError["denial"]; cause?: unknown;
+  }) {
+    super(
+      `[forkpoint] call denied by interceptor${opts.guard ? ` "${opts.guard}"` : ""}` +
+      `${opts.denial === "explicit" || opts.denial === "recorded" ? "" : ` (${opts.denial})`}: ${opts.reason}. ` +
+      "The live call was NOT executed.",
+      opts.cause !== undefined ? { cause: opts.cause } : undefined);
+    this.name = "InterceptorDeniedError";
+    if (opts.guard !== undefined) this.guard = opts.guard;
+    this.reason = opts.reason;
+    this.denial = opts.denial;
   }
 }
 
@@ -119,6 +146,18 @@ export class FlightRecorder {
     }
     if (opts.interceptors !== undefined && !Array.isArray(opts.interceptors)) {
       throw new Error("interceptors must be an array");
+    }
+    for (const interceptor of opts.interceptors ?? []) {
+      if (!interceptor || typeof interceptor !== "object" ||
+          (interceptor.name !== undefined && typeof interceptor.name !== "string") ||
+          (interceptor.onEvent !== undefined && typeof interceptor.onEvent !== "function") ||
+          (interceptor.onRequest !== undefined && typeof interceptor.onRequest !== "function")) {
+        throw new Error("each interceptor must be an object with optional string name and function onEvent/onRequest hooks");
+      }
+    }
+    if (opts.interceptorTimeoutMs !== undefined &&
+        (!Number.isFinite(opts.interceptorTimeoutMs) || opts.interceptorTimeoutMs <= 0)) {
+      throw new Error(`interceptorTimeoutMs must be a finite number > 0, got ${String(opts.interceptorTimeoutMs)}`);
     }
     this.mode = opts.mode;
     this.opts = opts;
@@ -406,6 +445,106 @@ export class FlightRecorder {
     }
   }
 
+  /**
+   * Run `onRequest` guards in registration order, awaiting each: the
+   * first deny/crash/timeout/invalid verdict short-circuits the rest
+   * and the call itself. Unlike `onEvent` observers (swallowed,
+   * unawaited), a guard failure must never silently allow a live
+   * write, so every failure mode denies. Throws InterceptorDeniedError.
+   */
+  private async runGuards(ctx: CallContext, live: boolean): Promise<void> {
+    const guards = (this.opts.interceptors ?? []).filter((i) => i.onRequest);
+    if (guards.length === 0) return;
+    const timeoutMs = this.opts.interceptorTimeoutMs ?? 5000;
+    for (const guard of guards) {
+      const context: InterceptorRequestContext = {
+        kind: ctx.kind,
+        ...(ctx.label.tool ? { tool: ctx.label.tool } : {}),
+        ...(ctx.label.model ? { model: ctx.label.model } : {}),
+        mode: this.mode,
+        live,
+        write: ctx.kind === "mcp" && ctx.label.tool !== undefined &&
+          ((this.opts.writeTools ?? []).includes(ctx.label.tool) || WRITE_HINT.test(ctx.label.tool)),
+        matchKey: ctx.matchKey,
+        // Fresh deep copy per guard: mutating the view must not reach
+        // the cassette, the fingerprint, or the next guard.
+        request: cloneValue(ctx.prepared),
+      };
+      let verdict: unknown;
+      try {
+        verdict = await new Promise((resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(new InterceptorDeniedError({
+              guard: guard.name, denial: "timeout",
+              reason: `guard did not settle within ${timeoutMs}ms`,
+            })), timeoutMs);
+          timer.unref?.();
+          // Late settlement after a timeout is swallowed here, never
+          // an unhandled rejection and never a second decision.
+          Promise.resolve().then(() => guard.onRequest!(context)).then(
+            (v) => { clearTimeout(timer); resolve(v); },
+            (e: unknown) => { clearTimeout(timer); reject(e); });
+        });
+      } catch (err) {
+        if (err instanceof InterceptorDeniedError) throw err;
+        throw new InterceptorDeniedError({
+          guard: guard.name, denial: "crash",
+          reason: err instanceof Error ? err.message : String(err),
+          cause: err,
+        });
+      }
+      if (verdict === undefined || verdict === null) continue;
+      if (typeof verdict === "object" &&
+          typeof (verdict as { deny?: unknown }).deny === "string" &&
+          (verdict as { deny: string }).deny.length > 0) {
+        throw new InterceptorDeniedError({
+          guard: guard.name, denial: "explicit",
+          reason: (verdict as { deny: string }).deny,
+        });
+      }
+      // No `allow` verdict exists: anything else (e.g. `{allow:true}`
+      // from a policy-engine-shaped plugin) is a guard bug, and a
+      // buggy guard denies rather than silently passing the call.
+      throw new InterceptorDeniedError({
+        guard: guard.name, denial: "invalid",
+        reason: "guard returned an invalid verdict (expected void or { deny: string }; there is no allow verdict)",
+      });
+    }
+  }
+
+  /** Record a guard denial as a first-class event, then rethrow. */
+  private pushDenied(ctx: CallContext, err: InterceptorDeniedError): void {
+    // The reason is guard-controlled text: redact secret shapes,
+    // strip control chars, cap length before it lands in a cassette
+    // that may be committed to a repo.
+    const reason = String(redactValue(err.reason))
+      .replace(/[\u0000-\u001f\u007f-\u009f]/g, "?")
+      .slice(0, 500);
+    const event: TraceEvent = {
+      type: "event", seq: ctx.startSeq, startSeq: ctx.startSeq, endSeq: this.nextEndSeq++,
+      kind: ctx.kind,
+      ...(ctx.label.tool ? { tool: ctx.label.tool } : {}),
+      ...(ctx.label.model ? { model: ctx.label.model } : {}),
+      matchKey: ctx.matchKey, occurrence: ctx.occurrence, ...ctx.identity,
+      request: ctx.prepared,
+      response: { denied: { ...(err.guard ? { guard: err.guard } : {}), reason, denial: err.denial } },
+      status: "denied", durationMs: Date.now() - ctx.started,
+    };
+    this.events.push(event);
+    this.emit(event);
+    this.endImplicit(ctx);
+  }
+
+  /** Throw the recorded denial for a replayed `denied` event. */
+  private throwRecordedDenial(recorded: TraceEvent): never {
+    const denied = (recorded.response as { denied?: { guard?: string; reason?: string } } | null)?.denied;
+    throw new InterceptorDeniedError({
+      guard: typeof denied?.guard === "string" ? denied.guard : undefined,
+      reason: typeof denied?.reason === "string" && denied.reason ? denied.reason : "recorded denial",
+      denial: "recorded",
+    });
+  }
+
   private pushReplay(ctx: CallContext, recorded: TraceEvent): void {
     const event: TraceEvent = {
       type: "event", seq: ctx.startSeq, startSeq: ctx.startSeq, endSeq: this.nextEndSeq++,
@@ -463,9 +602,19 @@ export class FlightRecorder {
       throw new Error(`timeoutMs must be a finite number >= 0, got ${String(callOpts.timeoutMs)}`);
     }
     const ctx = this.beginCall(kind, label, request, callOpts);
+    // Guards run before live execution AND before baseline matching:
+    // a deny consumes no baseline event and executes nothing.
+    try {
+      await this.runGuards(ctx, liveEnabled);
+    } catch (err) {
+      if (err instanceof InterceptorDeniedError) this.pushDenied(ctx, err);
+      else this.endImplicit(ctx);
+      throw err;
+    }
     if (!liveEnabled) {
       const recorded = this.matchBaseline(ctx);
       this.pushReplay(ctx, recorded);
+      if (recorded.status === "denied") this.throwRecordedDenial(recorded);
       if (recorded.status === "error") {
         const msg = (recorded.response as { error?: string } | null)?.error ?? "recorded error";
         throw new Error(msg);
@@ -569,9 +718,17 @@ export class FlightRecorder {
   ): Promise<Response> {
     const model = (request.body as { model?: string } | null)?.model;
     const ctx = this.beginCall("llm", model ? { model } : {}, request, {});
+    try {
+      await this.runGuards(ctx, this.llmLive());
+    } catch (err) {
+      if (err instanceof InterceptorDeniedError) this.pushDenied(ctx, err);
+      else this.endImplicit(ctx);
+      throw err;
+    }
     if (!this.llmLive()) {
       const recorded = this.matchBaseline(ctx);
       this.pushReplay(ctx, recorded);
+      if (recorded.status === "denied") this.throwRecordedDenial(recorded);
       if (recorded.status === "error") {
         const msg = (recorded.response as { error?: string } | null)?.error ?? "recorded error";
         throw new Error(msg);
