@@ -790,7 +790,19 @@ function usageOf(response: unknown): { usage?: { inputTokens?: number; outputTok
     v !== undefined && Number.isSafeInteger(v) && v >= 0 ? v : undefined;
   const u = r?.usage ?? r?.payload?.usage ?? r?.payload?.sse?.usage;
   if (u) {
-    const input = count(u["prompt_tokens"] ?? u["input_tokens"]);
+    // Anthropic input_tokens is only the uncached part: cache creation
+    // and cache read are disjoint addends (unlike OpenAI cached_tokens
+    // / Gemini cachedContentTokenCount, subsets of the prompt count),
+    // so input = input_tokens + cache_creation + cache_read or a
+    // prompt-caching call's cost is silently understated. Malformed
+    // components drop out individually.
+    const base = count(u["input_tokens"]);
+    const cacheCreation = count(u["cache_creation_input_tokens"]);
+    const cacheRead = count(u["cache_read_input_tokens"]);
+    const anthropicInput = base === undefined && cacheCreation === undefined && cacheRead === undefined
+      ? undefined : count((base ?? 0) + (cacheCreation ?? 0) + (cacheRead ?? 0));
+    const input = u["prompt_tokens"] !== undefined && u["prompt_tokens"] !== null
+      ? count(u["prompt_tokens"]) : anthropicInput;
     const output = count(u["completion_tokens"] ?? u["output_tokens"]);
     return { usage: { ...(input !== undefined ? { inputTokens: input } : {}), ...(output !== undefined ? { outputTokens: output } : {}) } };
   }

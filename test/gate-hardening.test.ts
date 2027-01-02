@@ -298,6 +298,35 @@ test("Gemini usageMetadata: thoughts count as output, toolUsePrompt as input, ca
     "token delta sees the thoughts change");
 });
 
+test("Anthropic usage: cache creation/read are disjoint input addends", async () => {
+  const record = async (usage: unknown) => {
+    const rec = new FlightRecorder({ mode: "record" });
+    await rec.llm({ model: "claude-x", messages: [] }, async () => ({
+      content: [{ type: "text", text: "hello" }], usage,
+    }));
+    return rec.trace();
+  };
+  const a = await record({
+    input_tokens: 10, cache_creation_input_tokens: 100,
+    cache_read_input_tokens: 1000, output_tokens: 3,
+  });
+  assert.deepEqual(a.events[0]!.usage, { inputTokens: 1110, outputTokens: 3 },
+    "input_tokens alone is only the uncached part");
+  const cacheOnly = diffTraces(a, await record({
+    input_tokens: 10, cache_creation_input_tokens: 0,
+    cache_read_input_tokens: 2000, output_tokens: 3,
+  }));
+  assert.equal(cacheOnly.verdict, "identical",
+    "cache-hit change is cost drift, not trajectory drift");
+  assert.ok(cacheOnly.tokenDeltaPct !== null && cacheOnly.tokenDeltaPct > 0);
+  const bad = await record({
+    input_tokens: 10, cache_creation_input_tokens: -5,
+    cache_read_input_tokens: "lots", output_tokens: 3,
+  });
+  assert.deepEqual(bad.events[0]!.usage, { inputTokens: 10, outputTokens: 3 },
+    "malformed cache components drop out instead of poisoning the sum");
+});
+
 function streamedTrace(toolCalls: unknown, extra: Record<string, unknown> = {}): Trace {
   return trace([ev({
     response: {
