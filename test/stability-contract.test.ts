@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  FlightRecorder, diffHtml, diffReport, diffTraces,
+  FlightRecorder, diffHtml, diffReport, diffTraces, wrapFetch,
 } from "../src/index.js";
 import type { Trace, TraceEvent } from "../src/index.js";
 
@@ -97,6 +97,56 @@ test("signal: pre-aborted call never executes, consumes nothing, records nothing
     await replay.tool("write_file", { path: "x" }, async () => { live++; return {}; }),
     { ok: true });
   replay.assertExhausted();
+});
+
+test("signal: pre-aborted wrapFetch never executes, consumes nothing, records nothing", async () => {
+  const url = "https://api.example.com/v1/chat/completions";
+  const plainBody = JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] });
+  const streamBody = JSON.stringify({ model: "m", stream: true, messages: [{ role: "user", content: "hi" }] });
+  let live = 0;
+  const fakeFetch = async (_input: string | URL | Request, init?: RequestInit) => {
+    live++;
+    const streaming = String(init?.body ?? "").includes('"stream":true');
+    return streaming
+      ? new Response('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          { status: 200, headers: { "content-type": "text/event-stream" } })
+      : new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }),
+          { status: 200, headers: { "content-type": "application/json" } });
+  };
+
+  const rec = new FlightRecorder({ mode: "record" });
+  const recording = wrapFetch(rec, fakeFetch);
+  await (await recording(url, { method: "POST", body: plainBody })).text();
+  await (await recording(url, { method: "POST", body: streamBody })).text();
+  const baseline = rec.trace();
+  assert.equal(baseline.events.length, 2);
+  live = 0;
+
+  const ctl = new AbortController();
+  ctl.abort();
+  const replay = new FlightRecorder({ mode: "strict-replay", baseline });
+  const replaying = wrapFetch(replay, fakeFetch);
+  for (const body of [plainBody, streamBody]) {
+    await assert.rejects(
+      () => replaying(url, { method: "POST", body, signal: ctl.signal }),
+      (e: unknown) => e instanceof Error && e.name === "AbortError");
+  }
+  assert.equal(live, 0, "live fetch never invoked for a pre-aborted call");
+  assert.equal(replay.remainingBaseline, 2, "baseline not consumed by aborted calls");
+  assert.equal(replay.trace().events.length, 0, "aborted calls record nothing");
+  // The same calls without the signal still replay afterwards.
+  await (await replaying(url, { method: "POST", body: plainBody })).text();
+  await (await replaying(url, { method: "POST", body: streamBody })).text();
+  replay.assertExhausted();
+
+  // Live mode: the underlying fetch must not run at all, even if a
+  // custom fetch implementation would ignore the signal itself.
+  const liveRec = new FlightRecorder({ mode: "record" });
+  await assert.rejects(
+    () => wrapFetch(liveRec, fakeFetch)(url, { method: "POST", body: plainBody, signal: ctl.signal }),
+    (e: unknown) => e instanceof Error && e.name === "AbortError");
+  assert.equal(live, 0);
+  assert.equal(liveRec.trace().events.length, 0);
 });
 
 test("timeoutMs: hanging live call records aborted, throws TimeoutError, late settlement swallowed", async () => {

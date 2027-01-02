@@ -5,6 +5,16 @@
 Post-0.4.0 work (Roadmap Phase 6 hardening and the inspect/verify/report
 APIs below) ships in 0.5.0; the published 0.4.0 predates it.
 
+- `wrapFetch` now honors a pre-aborted `AbortSignal`: it never
+  forwarded the caller's signal to the recorder (and the streaming
+  path never checked it), so an already-cancelled LLM fetch replayed
+  successfully in strict-replay — consuming the baseline event and
+  returning a response the caller had cancelled — instead of
+  rejecting with `AbortError` like `fetch` and `recorder.llm()`/
+  `tool()` do. Pre-aborted calls now reject before anything executes,
+  is consumed, or is recorded, streaming and non-streaming alike.
+  189 tests.
+
 - Interceptor guards (Roadmap Phase 5, first slice): experimental
   `onRequest` hooks are veto-only — awaited in registration order
   before a call executes live or consumes a baseline event, and

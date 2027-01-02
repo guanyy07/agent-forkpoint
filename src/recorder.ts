@@ -87,6 +87,14 @@ function isAbortError(err: unknown): boolean {
   return err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError");
 }
 
+/** Pre-aborted contract: throw before anything runs, is consumed, or is recorded. */
+function throwIfAborted(signal: AbortSignal | null | undefined): void {
+  if (!signal?.aborted) return;
+  throw signal.reason instanceof Error
+    ? signal.reason
+    : new DOMException("The operation was aborted", "AbortError");
+}
+
 /**
  * Deep copy for values crossing the recorder boundary (interceptor
  * copies, replayed responses). structuredClone first; JSON round-trip
@@ -592,11 +600,7 @@ export class FlightRecorder {
     // Pre-aborted: nothing runs, nothing is consumed, nothing is
     // recorded, no seq is burned. A write tool must never execute
     // because the caller forgot to check its own signal.
-    if (callOpts.signal?.aborted) {
-      throw callOpts.signal.reason instanceof Error
-        ? callOpts.signal.reason
-        : new DOMException("The operation was aborted", "AbortError");
-    }
+    throwIfAborted(callOpts.signal);
     if (callOpts.timeoutMs !== undefined &&
         (!Number.isFinite(callOpts.timeoutMs) || callOpts.timeoutMs < 0)) {
       throw new Error(`timeoutMs must be a finite number >= 0, got ${String(callOpts.timeoutMs)}`);
@@ -716,6 +720,7 @@ export class FlightRecorder {
     liveFetch: () => Promise<Response>,
     signal?: AbortSignal | null,
   ): Promise<Response> {
+    throwIfAborted(signal);
     const model = (request.body as { model?: string } | null)?.model;
     const ctx = this.beginCall("llm", model ? { model } : {}, request, {});
     try {
@@ -1047,7 +1052,10 @@ export function wrapFetch(recorder: FlightRecorder, fetchFn: FetchFn): FetchFn {
         payload: parseMaybeJson(text),
         __live: res,
       } as unknown;
-    });
+      // Forward the caller's signal: without it a pre-aborted fetch
+      // replayed successfully (consuming the baseline) instead of
+      // rejecting like fetch — and like recorder.llm/tool — must.
+    }, signal ? { signal } : {});
 
     const rec = recorded as {
       status?: number; headers?: Record<string, string>; payload?: unknown; __live?: Response;
